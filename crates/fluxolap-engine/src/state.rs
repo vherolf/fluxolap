@@ -509,7 +509,7 @@ impl AppState {
             return Ok(ld.clone());
         }
         let wire_id = databases.get(database_id).ok_or_else(FluxolapError::database_not_found)?.wire_id;
-        let loaded = Arc::new(self.load_database_data(wire_id).map_err(|e| FluxolapError::internal(e.to_string()))?);
+        let loaded = Arc::new(self.load_database_data(wire_id, database_id).map_err(|e| FluxolapError::internal(e.to_string()))?);
         // Two first accesses can both get here and both load the file; the one
         // registered first wins and the other copy is dropped unused --
         // replacing it would lose whatever was already written through it.
@@ -523,9 +523,16 @@ impl AppState {
     /// entry in `file_index` -- "never saved yet" (a freshly created
     /// database) and "has no file" are indistinguishable at this point
     /// and both mean the same thing: nothing to load.
-    fn load_database_data(&self, wire_id: u32) -> Result<LoadedDatabase, Box<dyn std::error::Error>> {
+    ///
+    /// The file's tables are retargeted to `database_id`, the registry's id now: every lookup filters by it
+    /// (`list_in_database`, `find_by_name`), and a file keeps the id of the registry that wrote it. After a registry rebuild
+    /// (`rebuild_registry_from_files`: new ids) every database used to look empty -- its data in memory but under an id
+    /// nothing asks for.
+    fn load_database_data(&self, wire_id: u32, database_id: DatabaseId) -> Result<LoadedDatabase, Box<dyn std::error::Error>> {
         let Some(path) = self.indexed_path(wire_id) else { return Ok(LoadedDatabase::empty()) };
-        let (_identity, snapshot, storage_data) = load_database_file(std::fs::File::open(&path)?)?;
+        let (_identity, mut snapshot, storage_data) = load_database_file(std::fs::File::open(&path)?)?;
+        snapshot.dimensions.retarget_database_id(database_id);
+        snapshot.cubes.retarget_database_id(database_id);
         Ok(LoadedDatabase::from_snapshot(snapshot, storage_data))
     }
 
