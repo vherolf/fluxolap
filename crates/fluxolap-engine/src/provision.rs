@@ -74,8 +74,8 @@ pub fn register_in_system_dimension(dimensions: &mut DimensionTable, database_id
 /// was truly just created -- propagated as a real error rather than
 /// asserted, purely as defense in depth.
 pub fn provision_system_dimension(loaded: &LoadedDatabase, database_id: DatabaseId) -> Result<(), FluxolapError> {
-    let mut dimensions = loaded.dimensions.write().expect("dimensions lock poisoned");
-    let mut cubes = loaded.cubes.write().expect("cubes lock poisoned");
+    let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+    let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let system_dim_id = dimensions.create(database_id, SYSTEM_DIMENSION_NAME, DIM_TYPE_SYSTEM).map_err(map_dimension_error)?;
     provision_attribute_backing(&mut dimensions, &mut cubes, database_id, system_dim_id, SYSTEM_DIMENSION_NAME)
 }
@@ -84,7 +84,7 @@ pub fn provision_system_dimension(loaded: &LoadedDatabase, database_id: Database
 /// dimension (unconditionally, regardless of `db_type`, matching
 /// `FluxolapConnection.addDatabase`), and persists the registry.
 pub fn create_database(state: &AppState, name: &str, db_type: u32) -> Result<DatabaseId, FluxolapError> {
-    let mut databases = state.databases.write().expect("databases lock poisoned");
+    let mut databases = state.databases.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = databases.create(name, db_type).map_err(map_database_error)?;
     state.insert_new_loaded(id);
     let loaded = state.resolve_loaded(&databases, id)?;
@@ -103,11 +103,11 @@ pub fn create_database(state: &AppState, name: &str, db_type: u32) -> Result<Dat
 /// dimension created directly gets neither, avoiding
 /// attribute-on-attribute regress.
 pub fn create_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, name: &str, dim_type: u32) -> Result<DimensionId, FluxolapError> {
-    let mut dimensions = loaded.dimensions.write().expect("dimensions lock poisoned");
+    let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = dimensions.create(database_id, name, dim_type).map_err(map_dimension_error)?;
     if dim_type == DIM_TYPE_NORMAL || dim_type == DIM_TYPE_USER_INFO {
         if dim_type == DIM_TYPE_NORMAL {
-            let mut cubes = loaded.cubes.write().expect("cubes lock poisoned");
+            let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
             provision_attribute_backing(&mut dimensions, &mut cubes, database_id, id, name)?;
         }
         register_in_system_dimension(&mut dimensions, database_id, name);
@@ -136,8 +136,8 @@ fn attribute_backing(dimensions: &DimensionTable, cubes: &CubeTable, database_id
 /// `DIMENSION_IN_USE` while any other cube still uses the dimension --
 /// dropping it anyway would leave that cube pointing at nothing.
 pub fn destroy_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id: DimensionId) -> Result<(), FluxolapError> {
-    let mut dimensions = loaded.dimensions.write().expect("dimensions lock poisoned");
-    let mut cubes = loaded.cubes.write().expect("cubes lock poisoned");
+    let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+    let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let name = dimensions.get(dim_id).ok_or_else(FluxolapError::dimension_not_found)?.name.clone();
     let (attr_dim, attr_cube) = attribute_backing(&dimensions, &cubes, database_id, dim_id, &name);
 
@@ -167,8 +167,8 @@ pub fn destroy_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, dim_i
 /// it in step: the attribute dimension and cube become `"#_<new_name>_"`,
 /// and its element in the system dimension is renamed too.
 pub fn rename_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id: DimensionId, new_name: &str) -> Result<(), FluxolapError> {
-    let mut dimensions = loaded.dimensions.write().expect("dimensions lock poisoned");
-    let mut cubes = loaded.cubes.write().expect("cubes lock poisoned");
+    let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+    let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let old_name = dimensions.get(dim_id).ok_or_else(FluxolapError::dimension_not_found)?.name.clone();
     if old_name == new_name {
         return Ok(());

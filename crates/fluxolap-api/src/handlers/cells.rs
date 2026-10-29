@@ -29,8 +29,8 @@ macro_rules! open_cube {
     ($state:expr, $db:expr, $cube:expr => $loaded:ident, $dimensions:ident, $cube_id:ident, $cube_ref:ident) => {
         let db = database(&$state, $db)?;
         let $loaded = db.loaded;
-        let $dimensions = $loaded.dimensions.read().expect("dimensions lock poisoned");
-        let cubes = $loaded.cubes.read().expect("cubes lock poisoned");
+        let $dimensions = $loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let cubes = $loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
         let $cube_id = cube_id(&cubes, db.id, $cube)?;
         let $cube_ref = cubes.get($cube_id).expect("just found");
     };

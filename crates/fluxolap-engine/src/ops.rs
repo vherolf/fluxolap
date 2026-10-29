@@ -418,22 +418,26 @@ pub fn write_cell_with_limit(
     }
 
     let prefix = selective_prefix(dimensions, cube, |d| per_dim_weights[d].keys().copied().collect());
-    let old_sum: f64 = storage.par_fold_cells_in(
+    let combined_weight = |stored_path: &[ElementId]| -> Option<f64> {
+        let mut combined = 1.0;
+        for (d, elem) in stored_path.iter().enumerate() {
+            combined *= *per_dim_weights[d].get(elem)?;
+        }
+        Some(combined)
+    };
+    // (weighted sum, number of numeric cells, sum of their combined weights)
+    let (old_sum, old_count, old_weights): (f64, usize, f64) = storage.par_fold_cells_in(
         cube_id,
         &prefix,
-        || 0.0f64,
-        |acc: &mut f64, stored_path: &[ElementId], value: &CellValue| {
+        || (0.0f64, 0usize, 0.0f64),
+        |acc: &mut (f64, usize, f64), stored_path: &[ElementId], value: &CellValue| {
             let CellValue::Numeric(v) = value else { return };
-            let mut combined_weight = 1.0;
-            for (d, elem) in stored_path.iter().enumerate() {
-                match per_dim_weights[d].get(elem) {
-                    Some(&w) => combined_weight *= w,
-                    None => return,
-                }
-            }
-            *acc += v * combined_weight;
+            let Some(w) = combined_weight(stored_path) else { return };
+            acc.0 += v * w;
+            acc.1 += 1;
+            acc.2 += w;
         },
-        |a, b| a + b,
+        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
     );
 
     if old_sum != 0.0 {
@@ -441,6 +445,23 @@ pub fn write_cell_with_limit(
         storage.rewrite_area(cube_id, &leaves, |_, value| match value {
             CellValue::Numeric(v) => Some(CellValue::Numeric(v * factor)),
             CellValue::String(_) => None,
+        });
+        return Ok(());
+    }
+
+    // Stored cells that sum to 0 (+5 and -5, or a weight of -1) can't be
+    // scaled. They used to be taken for an empty area, and every base cell of
+    // the area was overwritten with `target / weight_sum`. Now only the stored
+    // cells get `target / (sum of their combined weights)`, so the aggregate
+    // reads back as `target` and no other base cell is written.
+    if old_count > 0 {
+        if old_weights == 0.0 {
+            return Err(FluxolapError::splash_not_possible("the stored values sum to 0 and their weights cancel out, cannot splash"));
+        }
+        let value = target / old_weights;
+        storage.rewrite_area(cube_id, &leaves, |path, old| match old {
+            CellValue::Numeric(_) if combined_weight(path).is_some() => Some(CellValue::Numeric(value)),
+            _ => Some(old.clone()),
         });
         return Ok(());
     }
@@ -753,6 +774,47 @@ mod tests {
         assert_eq!(at(&[total, top]), None);
         assert_eq!(storage.filled_count(cube_id), 1);
         assert_eq!(at(&[l[2], m[0]]), Some(CellValue::Numeric(7.0)));
+    }
+
+    /// Stored cells that sum to 0 are not an empty area: only they are set (to
+    /// target / the sum of their weights), no other base cell is written.
+    #[test]
+    fn splash_over_stored_cells_that_sum_to_zero_sets_only_those_cells() {
+        let (dims, cube_id, cube, l, m, total, top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[2], m[0]], CellValue::Numeric(7.0)); // outside the area
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(4.0)); // weight 1
+        storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(-2.0)); // weight 2: the area sums to 0
+        let at = |p: &[ElementId]| read_cell(&dims, &storage, cube_id, &cube, p);
+
+        write_cell(&dims, &storage, cube_id, &cube, vec![total, top], "30".into()).unwrap();
+        assert_eq!(at(&[total, top]), Some(CellValue::Numeric(30.0)));
+        assert_eq!(at(&[l[0], m[0]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(at(&[l[1], m[0]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(at(&[l[0], m[1]]), None, "an empty base cell stays empty");
+        assert_eq!(at(&[l[1], m[1]]), None);
+        assert_eq!(at(&[l[2], m[0]]), Some(CellValue::Numeric(7.0)));
+        assert_eq!(storage.filled_count(cube_id), 3);
+    }
+
+    /// +5 and +5 under weights +1 and -1: the values sum to 0 and so do the
+    /// weights, nothing can be distributed -- refused, nothing written.
+    #[test]
+    fn splash_over_cells_whose_weights_cancel_out_is_refused() {
+        let (mut dims, cube_id, cube, l, m, _total, _top) = splash_fixture();
+        let dim = dims.get_mut(cube.dimensions[0]).unwrap();
+        let net = dim.create_element("Net", 1).unwrap();
+        dim.add_children(net, &[(l[0], 1.0), (l[1], -1.0)]).unwrap();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(5.0));
+        storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(5.0));
+
+        assert!(write_cell(&dims, &storage, cube_id, &cube, vec![net, m[0]], "8".into()).is_err());
+        assert_eq!(read_cell(&dims, &storage, cube_id, &cube, &[l[0], m[0]]), Some(CellValue::Numeric(5.0)));
+        assert_eq!(read_cell(&dims, &storage, cube_id, &cube, &[l[1], m[0]]), Some(CellValue::Numeric(5.0)));
+        assert_eq!(storage.filled_count(cube_id), 2);
     }
 
     #[test]

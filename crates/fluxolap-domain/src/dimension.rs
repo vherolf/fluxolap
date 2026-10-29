@@ -269,8 +269,29 @@ impl Dimension {
             }
             self.promote_to_consolidated(*parent);
         }
+        self.normalize_positions();
         self.changed();
         Ok(())
+    }
+
+    /// Makes the positions dense again (0..n-1), keeping the elements' order;
+    /// equal positions are ordered by wire id (the older element first).
+    /// Returns whether anything changed. `destroy_elements` calls it: a delete
+    /// left a gap, and the next `create_element` (`position = len()`) then got
+    /// a position already taken, so the order and `move_element` (which assumes
+    /// dense positions) went wrong. A database loaded from a file written
+    /// before that calls it to repair the positions.
+    pub fn normalize_positions(&mut self) -> bool {
+        let mut order: Vec<(u32, u32, ElementId)> = self.elements.iter().map(|(id, e)| (e.position, e.wire_id, id)).collect();
+        order.sort_unstable();
+        let mut changed = false;
+        for (index, &(position, _, id)) in order.iter().enumerate() {
+            if position != index as u32 {
+                self.elements.get_mut(id).expect("just listed").position = index as u32;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn rename_element(&mut self, id: ElementId, new_name: &str) -> Result<(), DomainError> {
@@ -549,6 +570,11 @@ impl DimensionTable {
         for dim in self.dimensions.values_mut() {
             dim.rebuild_wire_id_index();
         }
+    }
+
+    /// `Dimension::normalize_positions` for every dimension; returns how many changed.
+    pub fn normalize_positions(&mut self) -> usize {
+        self.dimensions.values_mut().filter_map(|dim| dim.normalize_positions().then_some(())).count()
     }
 
     pub fn create(&mut self, database_id: DatabaseId, name: &str, dim_type: u32) -> Result<DimensionId, DomainError> {
@@ -949,6 +975,26 @@ mod tests {
         let b = dim.create_element("b", ElementType::Numeric as u32).unwrap();
         assert!(dim.get_element(a).is_none());
         assert_eq!(dim.get_element(b).unwrap().name, "b");
+    }
+
+    /// After a delete the positions are dense again, so the next new element
+    /// gets a free position; a dimension with duplicates is repaired in order.
+    #[test]
+    fn a_delete_keeps_positions_dense_and_normalize_repairs_duplicates() {
+        let mut dim = new_dim();
+        let [a, b, c] = ["A", "B", "C"].map(|n| dim.create_element(n, 1).unwrap());
+        dim.destroy_elements(&[a]).unwrap();
+        let d = dim.create_element("D", 1).unwrap();
+        let mut positions: Vec<(u32, &str)> = dim.list_elements().map(|(_, e)| (e.position, e.name.as_str())).collect();
+        positions.sort_unstable();
+        assert_eq!(positions, vec![(0, "B"), (1, "C"), (2, "D")]);
+
+        // a file written before: C and D share position 2
+        dim.elements.get_mut(c).unwrap().position = 2;
+        dim.elements.get_mut(b).unwrap().position = 0;
+        assert!(dim.normalize_positions());
+        assert_eq!([b, c, d].map(|id| dim.get_element(id).unwrap().position), [0, 1, 2], "C is older (lower wire id), so it comes first");
+        assert!(!dim.normalize_positions(), "nothing left to change");
     }
 
     #[test]

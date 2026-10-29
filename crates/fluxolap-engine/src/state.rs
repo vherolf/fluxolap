@@ -13,6 +13,38 @@ use tokio::sync::Notify;
 
 const REGISTRY_FILE: &str = "registry.bin.zst";
 
+/// Suffix of the temporary file a save writes before it renames it over the
+/// real one (`write_atomically`). A leftover one (a crash mid-save) is never a
+/// database file candidate; `load_from_dir` removes it.
+const SAVING_SUFFIX: &str = ".saving";
+
+/// The format flags every file written now carries (`save_database_file`).
+const FILE_CELLS_CHECKED: u32 = 1;
+const FILE_FLAGS: u32 = FILE_CELLS_CHECKED;
+
+/// Makes every temporary file name unique, so two writes of the same file at
+/// once (the registry, an export) never share one.
+static SAVING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// `unload`'s answer when the database stays in use through every attempt.
+pub const DATABASE_IN_USE: &str = "database is in use (writes still arriving), not unloaded";
+const UNLOAD_ATTEMPTS: usize = 3;
+
+/// Dimensions, cubes and cells of one moment: the dimension and cube read
+/// locks are held until the cells are copied too, so no element or cube can
+/// appear in between. Without that, a file could hold cells of an element it
+/// doesn't have, and after a reload the next new element got that element's
+/// key (SlotMap) and with it the stale cells. Structure edits wait for the
+/// in-memory copy only (not for compressing and writing); reads and cell
+/// writes don't wait. Lock order dimensions, then cubes, as everywhere that
+/// holds both (`provision`, the REST API, the embedding connector).
+fn consistent_snapshot(loaded: &LoadedDatabase) -> (DatabaseSnapshot, HashMap<CubeId, CubePartition>) {
+    let dimensions = loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let storage_data = loaded.storage.snapshot();
+    (DatabaseSnapshot { dimensions: dimensions.clone(), cubes: cubes.clone(), cells_checked: true }, storage_data)
+}
+
 /// Filesystem-safe rendering of a database name for use inside the file
 /// name a brand-new database is first saved under (see
 /// `database_file_name`) -- purely a human convenience for identifying
@@ -68,10 +100,14 @@ fn prune_databases_missing_their_file(databases: &mut DatabaseTable, file_index:
 /// entries (subdirectories, sockets, ...). Deliberately not filtered by
 /// extension or any naming pattern: file *discovery* is content-driven
 /// (see `DatabaseIdentity`), so a candidate is anything that isn't
-/// already spoken for by a more specific role.
+/// already spoken for by a more specific role. The one exception is a
+/// save's temporary file (`SAVING_SUFFIX`): left behind by a crash, it may
+/// be complete and claim the same `wire_id` as the real file.
 fn is_database_file_candidate(entry: &std::fs::DirEntry) -> bool {
-    if entry.path().file_name().and_then(|n| n.to_str()) == Some(REGISTRY_FILE) {
-        return false;
+    match entry.path().file_name().and_then(|n| n.to_str()) {
+        Some(REGISTRY_FILE) => return false,
+        Some(name) if name.ends_with(SAVING_SUFFIX) => return false,
+        _ => {}
     }
     entry.file_type().map(|t| t.is_file()).unwrap_or(false)
 }
@@ -187,6 +223,10 @@ pub struct LoadedDatabase {
     /// checking whether a database is loaded can never itself keep it
     /// pinned in memory.
     last_accessed: AtomicU64,
+    /// Held by `save_if_dirty` from taking the dirty flag to the rename: two
+    /// saves of one database (two executions ending together) run one after
+    /// the other, so an older snapshot can never land after a newer one.
+    save_lock: std::sync::Mutex<()>,
 }
 
 impl LoadedDatabase {
@@ -197,6 +237,7 @@ impl LoadedDatabase {
             storage: Storage::new(),
             dirty: AtomicBool::new(false),
             last_accessed: AtomicU64::new(unix_timestamp()),
+            save_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -205,12 +246,59 @@ impl LoadedDatabase {
         // call just below -- DimensionTable's by_wire_id index is
         // #[serde(skip)]'d the same way, for the same reason.
         snapshot.dimensions.rebuild_wire_id_indices();
-        Self {
+        let cells_checked = snapshot.cells_checked;
+        let loaded = Self {
             dimensions: RwLock::new(snapshot.dimensions),
             cubes: RwLock::new(snapshot.cubes),
             storage: Storage::from_snapshot(storage_data),
             dirty: AtomicBool::new(false),
             last_accessed: AtomicU64::new(unix_timestamp()),
+            save_lock: std::sync::Mutex::new(()),
+        };
+        loaded.repair(cells_checked);
+        loaded
+    }
+
+    /// Repairs what files written before 2026-10-29 can hold: duplicate element
+    /// positions (`Dimension::normalize_positions`, cheap, always) and cells of
+    /// elements that no longer exist -- a deleted element's cells used to stay
+    /// (the embedding connector didn't clear them). That check scans every cell
+    /// (about 290 ms per 5 million cells), so it runs only for a file without
+    /// the "cells checked" section, and marks the database dirty so the next
+    /// save writes the section: once per database.
+    fn repair(&self, cells_checked: bool) {
+        let fixed_dimensions = self.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison).normalize_positions();
+        let dimensions = self.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let cubes = self.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let mut removed = 0;
+        for (cube_id, cube) in cubes.iter().filter(|_| !cells_checked) {
+            let n = cube.dimensions.len();
+            let missing: Vec<std::collections::HashSet<fluxolap_domain::ElementId>> = self.storage.par_fold_cells(
+                cube_id,
+                || vec![std::collections::HashSet::new(); n],
+                |acc, path, _| {
+                    for (d, &element) in path.iter().enumerate().take(n) {
+                        if dimensions.get(cube.dimensions[d]).is_none_or(|dim| dim.get_element(element).is_none()) {
+                            acc[d].insert(element);
+                        }
+                    }
+                },
+                |mut a, b| {
+                    a.iter_mut().zip(b).for_each(|(x, y)| x.extend(y));
+                    a
+                },
+            );
+            for (d, set) in missing.into_iter().enumerate().filter(|(_, set)| !set.is_empty()) {
+                let mut area = vec![None; n];
+                area[d] = Some(set);
+                removed += self.storage.clear_area(cube_id, &area);
+            }
+        }
+        if fixed_dimensions > 0 || removed > 0 {
+            eprintln!("fluxolap: repaired a loaded database: positions of {fixed_dimensions} dimension(s), {removed} cell(s) of deleted elements removed");
+        }
+        if fixed_dimensions > 0 || !cells_checked {
+            self.mark_dirty();
         }
     }
 
@@ -315,6 +403,7 @@ impl AppState {
     /// disk immediately, not left to the next clean shutdown.
     pub fn load_from_dir(dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(dir)?;
+        remove_leftover_saves(dir);
         let registry_path = dir.join(REGISTRY_FILE);
         let (mut databases, file_index, rebuilt) = if registry_path.exists() {
             match load_compressed::<DatabaseTable>(&registry_path) {
@@ -367,7 +456,7 @@ impl AppState {
     /// `AppState` has no `data_dir` (pure in-memory mode).
     pub fn save_registry(&self) -> Result<(), Box<dyn std::error::Error>> {
         let Some(dir) = &self.data_dir else { return Ok(()) };
-        let databases = self.databases.read().expect("databases lock poisoned");
+        let databases = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
         save_compressed(&*databases, &dir.join(REGISTRY_FILE))
     }
 
@@ -377,7 +466,7 @@ impl AppState {
     /// genuinely nothing on disk for it yet, full stop -- no fallback
     /// filename to try instead.
     fn indexed_path(&self, wire_id: u32) -> Option<PathBuf> {
-        self.file_index.read().expect("file_index lock poisoned").get(&wire_id).cloned()
+        self.file_index.read().unwrap_or_else(fluxolap_storage::unpoison).get(&wire_id).cloned()
     }
 
     /// Where `wire_id` should be *written* to: its already-indexed path
@@ -415,14 +504,18 @@ impl AppState {
     /// risk here since `databases` is a genuinely hot lock (every
     /// database-scoped handler reads it).
     pub fn resolve_loaded(&self, databases: &DatabaseTable, database_id: DatabaseId) -> Result<Arc<LoadedDatabase>, FluxolapError> {
-        if let Some(ld) = self.loaded.read().expect("loaded lock poisoned").get(&database_id) {
+        if let Some(ld) = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).get(&database_id) {
             ld.touch();
             return Ok(ld.clone());
         }
         let wire_id = databases.get(database_id).ok_or_else(FluxolapError::database_not_found)?.wire_id;
         let loaded = Arc::new(self.load_database_data(wire_id).map_err(|e| FluxolapError::internal(e.to_string()))?);
+        // Two first accesses can both get here and both load the file; the one
+        // registered first wins and the other copy is dropped unused --
+        // replacing it would lose whatever was already written through it.
+        let mut guard = self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison);
+        let loaded = guard.entry(database_id).or_insert(loaded).clone();
         loaded.touch();
-        self.loaded.write().expect("loaded lock poisoned").insert(database_id, loaded.clone());
         Ok(loaded)
     }
 
@@ -442,7 +535,7 @@ impl AppState {
     /// never-modified database has nothing worth saving until its first
     /// real mutation marks it dirty).
     pub fn insert_new_loaded(&self, database_id: DatabaseId) {
-        self.loaded.write().expect("loaded lock poisoned").insert(database_id, Arc::new(LoadedDatabase::empty()));
+        self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison).insert(database_id, Arc::new(LoadedDatabase::empty()));
     }
 
     /// Saves `database_id`'s current data to its file if loaded and dirty.
@@ -450,35 +543,71 @@ impl AppState {
     /// Writes `DatabaseIdentity` as the file's own leading, self-
     /// contained record of what it is (`path_for_write`'s doc comment) --
     /// not derived from or checked against the path being written to.
+    ///
+    /// Writes go on during a save (cell writes only take read locks), so the
+    /// dirty flag is cleared *before* the snapshot: a write that lands while
+    /// the file is written sets it again and the next save picks it up. Before,
+    /// the flag was cleared after the file was written, over any write made
+    /// meanwhile, and the next save, the shutdown save and the idle unload all
+    /// skipped the database. A failed save sets the flag again.
     pub fn save_if_dirty(&self, database_id: DatabaseId) -> Result<(), Box<dyn std::error::Error>> {
-        let Some(loaded) = self.loaded.read().expect("loaded lock poisoned").get(&database_id).cloned() else { return Ok(()) };
+        let Some(loaded) = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).get(&database_id).cloned() else { return Ok(()) };
         if !loaded.dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let identity = {
-            let databases = self.databases.read().expect("databases lock poisoned");
-            let db = databases.get(database_id).ok_or("database not found in registry")?;
-            DatabaseIdentity { wire_id: db.wire_id, name: db.name.clone(), db_type: db.db_type }
-        };
+        let identity = self.identity(database_id)?;
         let Some(path) = self.path_for_write(identity.wire_id, &identity.name) else { return Ok(()) };
-        let snapshot = DatabaseSnapshot {
-            dimensions: loaded.dimensions.read().expect("dimensions lock poisoned").clone(),
-            cubes: loaded.cubes.read().expect("cubes lock poisoned").clone(),
-        };
-        let storage_data = loaded.storage.snapshot();
-        save_database_file(&(identity.clone(), snapshot, storage_data), std::fs::File::create(&path)?)?;
-        self.file_index.write().expect("file_index lock poisoned").insert(identity.wire_id, path);
-        loaded.dirty.store(false, Ordering::Relaxed);
-        Ok(())
+        let _saving = loaded.save_lock.lock().unwrap_or_else(fluxolap_storage::unpoison);
+        if !loaded.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(()); // another save took it meanwhile
+        }
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let (snapshot, storage_data) = consistent_snapshot(&loaded);
+            write_atomically(&path, |file| save_database_file(&(identity.clone(), snapshot, storage_data), file).map(drop))?;
+            self.file_index.write().unwrap_or_else(fluxolap_storage::unpoison).insert(identity.wire_id, path);
+            Ok(())
+        })();
+        if result.is_err() {
+            loaded.mark_dirty();
+        }
+        result
+    }
+
+    fn identity(&self, database_id: DatabaseId) -> Result<DatabaseIdentity, Box<dyn std::error::Error>> {
+        let databases = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let db = databases.get(database_id).ok_or("database not found in registry")?;
+        Ok(DatabaseIdentity { wire_id: db.wire_id, name: db.name.clone(), db_type: db.db_type })
     }
 
     /// Unloads `database_id` (saving first if dirty), freeing its
     /// `DimensionTable`/`CubeTable`/`Storage` from memory. No-op if not
-    /// currently loaded.
+    /// currently loaded. Refused with [`DATABASE_IN_USE`] when writes keep
+    /// arriving or another call holds the database (`try_unload`), after a
+    /// few attempts.
     pub fn unload(&self, database_id: DatabaseId) -> Result<(), Box<dyn std::error::Error>> {
+        for _ in 0..UNLOAD_ATTEMPTS {
+            if self.try_unload(database_id)? {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(DATABASE_IN_USE.into())
+    }
+
+    /// Saves `database_id` if dirty, then drops it from memory only if it is
+    /// still clean and nobody else holds it -- both checked under the `loaded`
+    /// write lock, so no new holder can appear in between. A write that got
+    /// the database before that (a call in flight) would otherwise go into
+    /// the dropped copy and be lost. `Ok(false)`: still loaded, try later.
+    fn try_unload(&self, database_id: DatabaseId) -> Result<bool, Box<dyn std::error::Error>> {
         self.save_if_dirty(database_id)?;
-        self.loaded.write().expect("loaded lock poisoned").remove(&database_id);
-        Ok(())
+        let mut guard = self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison);
+        let Some(loaded) = guard.get(&database_id) else { return Ok(true) };
+        if Arc::strong_count(loaded) > 1 || loaded.dirty.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        guard.remove(&database_id);
+        Ok(true)
     }
 
     /// Idle-timeout check: if `database_id` is loaded and has been
@@ -491,7 +620,7 @@ impl AppState {
             return Ok(false);
         }
         let idle_secs = {
-            let guard = self.loaded.read().expect("loaded lock poisoned");
+            let guard = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison);
             match guard.get(&database_id) {
                 Some(loaded) => loaded.idle_seconds(),
                 None => return Ok(false),
@@ -500,15 +629,15 @@ impl AppState {
         if idle_secs < (expiry_minutes as u64).saturating_mul(60) {
             return Ok(false);
         }
-        self.unload(database_id)?;
-        Ok(true)
+        // In use after all: stays loaded, the next check tries again.
+        self.try_unload(database_id)
     }
 
     /// Whether `database_id` is currently loaded. A pure status check --
     /// does not bump the idle-access clock (see `LoadedDatabase::last_accessed`'s
     /// doc comment).
     pub fn is_loaded(&self, database_id: DatabaseId) -> bool {
-        self.loaded.read().expect("loaded lock poisoned").contains_key(&database_id)
+        self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).contains_key(&database_id)
     }
 
     /// Removes `database_id`'s load state and on-disk file entirely -- no
@@ -520,8 +649,8 @@ impl AppState {
     /// `file_index` too, so it doesn't linger claiming a file that no
     /// longer has a registry entry behind it.
     pub fn forget(&self, database_id: DatabaseId, wire_id: u32) {
-        self.loaded.write().expect("loaded lock poisoned").remove(&database_id);
-        if let Some(path) = self.file_index.write().expect("file_index lock poisoned").remove(&wire_id) {
+        self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison).remove(&database_id);
+        if let Some(path) = self.file_index.write().unwrap_or_else(fluxolap_storage::unpoison).remove(&wire_id) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -529,13 +658,26 @@ impl AppState {
     /// Saves the registry plus every currently-loaded dirty database.
     /// Used at clean shutdown (`fluxolap_save_all`) -- does not touch
     /// unloaded databases (nothing to save: by construction, nothing
-    /// changed since their file was last written).
+    /// changed since their file was last written). A database that fails
+    /// to save doesn't stop the others or the registry: every database is
+    /// tried, and the error names each one that failed.
     pub fn save_all(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let ids: Vec<DatabaseId> = self.loaded.read().expect("loaded lock poisoned").keys().copied().collect();
+        let ids: Vec<DatabaseId> = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).keys().copied().collect();
+        let mut failures = Vec::new();
         for id in ids {
-            self.save_if_dirty(id)?;
+            if let Err(e) = self.save_if_dirty(id) {
+                let name = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison).get(id).map(|db| db.name.clone()).unwrap_or_else(|| format!("{id:?}"));
+                failures.push(format!("database {name}: {e}"));
+            }
         }
-        self.save_registry()
+        if let Err(e) = self.save_registry() {
+            failures.push(format!("registry: {e}"));
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("save failed for {} of the loaded databases or the registry: {}", failures.len(), failures.join("; ")).into())
+        }
     }
 
     /// Writes `database_id`'s *current* data to an arbitrary file `path`,
@@ -552,7 +694,8 @@ impl AppState {
     /// all and picked up transparently on next load -- naming was never
     /// what made a file findable; its own embedded identity is.
     pub fn export_loaded_to_path(&self, database_id: DatabaseId, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        save_database_file(&self.database_file(database_id)?, std::fs::File::create(path)?)?;
+        let file = self.database_file(database_id)?;
+        write_atomically(path, |out| save_database_file(&file, out).map(drop))?;
         Ok(())
     }
 
@@ -562,7 +705,7 @@ impl AppState {
     /// round-trips through [`Self::import_database_bytes`].
     pub fn export_database_bytes(&self, database_id: DatabaseId) -> Result<Vec<u8>, FluxolapError> {
         {
-            let databases = self.databases.read().expect("databases lock poisoned");
+            let databases = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
             self.resolve_loaded(&databases, database_id)?;
         }
         let file = self.database_file(database_id).map_err(|e| FluxolapError::internal(e.to_string()))?;
@@ -572,17 +715,10 @@ impl AppState {
     /// A loaded database as `(identity, snapshot, cells)` -- exactly what a
     /// per-database file holds.
     fn database_file(&self, database_id: DatabaseId) -> Result<DatabaseFile, Box<dyn std::error::Error>> {
-        let loaded = self.loaded.read().expect("loaded lock poisoned").get(&database_id).cloned().ok_or("database is not loaded")?;
-        let identity = {
-            let databases = self.databases.read().expect("databases lock poisoned");
-            let db = databases.get(database_id).ok_or("database not found in registry")?;
-            DatabaseIdentity { wire_id: db.wire_id, name: db.name.clone(), db_type: db.db_type }
-        };
-        let snapshot = DatabaseSnapshot {
-            dimensions: loaded.dimensions.read().expect("dimensions lock poisoned").clone(),
-            cubes: loaded.cubes.read().expect("cubes lock poisoned").clone(),
-        };
-        Ok((identity, snapshot, loaded.storage.snapshot()))
+        let loaded = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).get(&database_id).cloned().ok_or("database is not loaded")?;
+        let identity = self.identity(database_id)?;
+        let (snapshot, storage_data) = consistent_snapshot(&loaded);
+        Ok((identity, snapshot, storage_data))
     }
 
     /// Reads the `(DatabaseSnapshot, HashMap<CubeId, CubePartition>)` pair
@@ -621,7 +757,7 @@ impl AppState {
         snapshot.cubes.retarget_database_id(database_id);
         let loaded = LoadedDatabase::from_snapshot(snapshot, storage_data);
         loaded.mark_dirty();
-        self.loaded.write().expect("loaded lock poisoned").insert(database_id, Arc::new(loaded));
+        self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison).insert(database_id, Arc::new(loaded));
     }
 
     /// Imports a per-database file (from `data_dir` elsewhere, a backup, or
@@ -652,7 +788,7 @@ impl AppState {
     }
 
     fn import_parts(&self, (identity, snapshot, storage_data): DatabaseFile) -> Result<DatabaseId, FluxolapError> {
-        let mut databases = self.databases.write().expect("databases lock poisoned");
+        let mut databases = self.databases.write().unwrap_or_else(fluxolap_storage::unpoison);
         let id = databases.create(&identity.name, identity.db_type).map_err(crate::ops::map_database_error)?;
         drop(databases);
         self.insert_loaded_from_snapshot(id, snapshot, storage_data);
@@ -674,16 +810,18 @@ pub fn read_database_name(path: &Path) -> Option<String> {
     load_compressed::<DatabaseIdentity>(path).ok().map(|identity| identity.name)
 }
 
-/// What a per-database file holds, in order. After it the file has two more
-/// bincode values, the cubes' and the dimensions' modification times
-/// (`save_database_file`).
+/// What a per-database file holds, in order. After it the file has three more
+/// bincode values, the cubes' and the dimensions' modification times and the
+/// format flags (`save_database_file`).
 type DatabaseFile = (DatabaseIdentity, DatabaseSnapshot, HashMap<CubeId, CubePartition>);
 
 /// Writes a per-database file: the `DatabaseFile` tuple, then a
 /// `HashMap<CubeId, u64>` of the cubes' modification times
 /// (`CubePartition::modified`, unix seconds; cubes without one are left out),
 /// then a `HashMap<DimensionId, u64>` of the dimensions'
-/// (`Dimension::modified`, likewise). The times are sections of their own
+/// (`Dimension::modified`, likewise), then a `u32` of format flags
+/// (`FILE_FLAGS`; bit 0: no cells of deleted elements, since 2026-10-29).
+/// The times and flags are sections of their own
 /// behind the tuple, not fields of `CubePartition`/`Dimension`: bincode has no
 /// optional fields, so a new field would make every file written before it
 /// unreadable, while a reader that stops after the tuple or after the cubes'
@@ -695,6 +833,7 @@ fn save_database_file<W: std::io::Write>(file: &DatabaseFile, writer: W) -> Resu
     bincode::serialize_into(&mut bytes, &modified)?;
     let dimensions_modified: HashMap<DimensionId, u64> = file.1.dimensions.iter().filter(|(_, dim)| dim.modified() != 0).map(|(id, dim)| (id, dim.modified())).collect();
     bincode::serialize_into(&mut bytes, &dimensions_modified)?;
+    bincode::serialize_into(&mut bytes, &FILE_FLAGS)?;
     let mut encoder = zstd::Encoder::new(writer, 0)?;
     encoder.write_all(&bytes)?;
     Ok(encoder.finish()?)
@@ -720,13 +859,59 @@ fn load_database_file<R: std::io::Read>(reader: R) -> Result<DatabaseFile, Box<d
                     dim.set_modified(unix_seconds);
                 }
             }
+            if let Ok(flags) = bincode::deserialize_from::<_, u32>(&mut reader) {
+                file.1.cells_checked = flags & FILE_CELLS_CHECKED != 0;
+            }
         }
     }
     Ok(file)
 }
 
 fn save_compressed<T: serde::Serialize>(value: &T, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    save_compressed_to(value, std::fs::File::create(path)?)?;
+    write_atomically(path, |file| save_compressed_to(value, file).map(drop))
+}
+
+/// Writes `path` so that it is either the old file or the complete new one,
+/// never a truncated mix: `write` fills a temporary file next to it
+/// (`.<name>.<pid>-<n>.saving`), which is flushed to disk and then renamed over `path`;
+/// the directory is synced so the rename survives a power loss too. On any
+/// error the temporary file is removed and `path` is left as it was. Before
+/// this, a save cut off by a kill or a full disk left only a truncated copy,
+/// which the next start skipped and pruned from the registry.
+/// Removes the temporary files of saves cut off before their rename (see
+/// `write_atomically`); the real files next to them are complete.
+fn remove_leftover_saves(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let is_leftover = entry.file_name().to_str().is_some_and(|n| n.starts_with('.') && n.ends_with(SAVING_SUFFIX));
+        if is_leftover && entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            eprintln!("fluxolap: removing {}, left by a save that was cut off", entry.path().display());
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn write_atomically(path: &Path, write: impl FnOnce(&mut std::fs::File) -> Result<(), Box<dyn std::error::Error>>) -> Result<(), Box<dyn std::error::Error>> {
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or("save path has no file name")?;
+    let n = SAVING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{name}.{}-{n}{SAVING_SUFFIX}", std::process::id()));
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut file = std::fs::File::create(&temp)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return result;
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -753,4 +938,28 @@ fn load_compressed<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box
 fn load_compressed_from<T: serde::de::DeserializeOwned, R: std::io::Read>(reader: R) -> Result<T, Box<dyn std::error::Error>> {
     let decoder = zstd::Decoder::new(reader)?;
     Ok(bincode::deserialize_from(std::io::BufReader::with_capacity(256 * 1024, decoder))?)
+}
+
+#[cfg(test)]
+mod write_atomically_tests {
+    use super::*;
+
+    /// A write that fails halfway leaves the old file untouched and no temporary file behind.
+    #[test]
+    fn a_write_that_fails_halfway_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("fluxolap_write_atomically_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("db.bin.zst");
+        std::fs::write(&path, b"old complete content").unwrap();
+
+        let result = write_atomically(&path, |file| {
+            file.write_all(b"new, cut")?;
+            Err("disk full".into())
+        });
+
+        assert_eq!(result.unwrap_err().to_string(), "disk full");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old complete content");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the temporary file is removed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

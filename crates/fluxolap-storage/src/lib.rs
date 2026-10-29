@@ -25,6 +25,20 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+/// Takes over a lock that a panic in another call left poisoned, instead of
+/// failing on it: `catch_unwind` at the FFI boundary turns the panic itself
+/// into an error, but with `.expect("... poisoned")` every later call on the
+/// same database failed too, until a restart. What the panicking call left
+/// half-done stays as it is, as after any other failed call. Logged once per
+/// process.
+pub fn unpoison<T>(e: std::sync::PoisonError<T>) -> T {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("fluxolap: a lock was poisoned by an earlier panic; going on with its data as it was left");
+    }
+    e.into_inner()
+}
+
 /// A stored cell's path, keyed by `ElementId` (an 8-byte `Copy` slotmap
 /// key) per cube dimension. `Vec<ElementId>` was the original
 /// representation, but every `Storage::cells` key is one heap allocation
@@ -119,7 +133,8 @@ pub struct CubeLock {
     /// One entry per cell write this lock has journaled, oldest first:
     /// the leaf path and its value immediately before the write (`None`
     /// if the cell didn't exist yet). Rollback pops from the end
-    /// and restores each value; commit just discards the log.
+    /// and restores each value; commit just discards the log. Always
+    /// empty for a `whole` lock, which can't be rolled back.
     pub undo_log: Vec<(Vec<ElementId>, Option<CellValue>)>,
 }
 
@@ -341,6 +356,15 @@ pub struct CubePartition {
 }
 
 impl CubePartition {
+    /// Whether a write must be journaled: only area locks keep an undo log. A
+    /// whole-cube lock can't be rolled back, only committed (`CubeLock.whole`),
+    /// so journaling under it only cost memory -- every write of a load under
+    /// `lockComplete`, new cells included: about 94 MB per million cells of a
+    /// 6-dimension cube, copied once more by a save running meanwhile.
+    fn journals(&self) -> bool {
+        self.locks.iter().any(|l| !l.whole)
+    }
+
     /// Sizes the hot tier's columns from the cube's real dimension count
     /// up front -- the normal case, since a cube's dimension count is
     /// known the moment it's created (`Storage::cube_created`). Without
@@ -617,7 +641,7 @@ impl Storage {
     /// drops the outer guard immediately. Returns `None` for a cube with
     /// no partition yet (never created, or destroyed).
     fn partition(&self, cube: CubeId) -> Option<Arc<RwLock<CubePartition>>> {
-        self.cubes.read().expect("storage outer lock poisoned").get(&cube).cloned()
+        self.cubes.read().unwrap_or_else(unpoison).get(&cube).cloned()
     }
 
     /// Like `partition`, but auto-creates an empty partition if the cube
@@ -632,7 +656,7 @@ impl Storage {
         if let Some(p) = self.partition(cube) {
             return p;
         }
-        self.cubes.write().expect("storage outer lock poisoned").entry(cube).or_default().clone()
+        self.cubes.write().unwrap_or_else(unpoison).entry(cube).or_default().clone()
     }
 
     /// Must be called when a cube is created, so `filled_count`/`get`
@@ -646,11 +670,11 @@ impl Storage {
     /// `CubePartition::with_dims`'s doc comment for why this matters
     /// beyond just avoiding a later resize).
     pub fn cube_created(&self, id: CubeId, n_dims: usize) {
-        self.cubes.write().expect("storage outer lock poisoned").entry(id).or_insert_with(|| Arc::new(RwLock::new(CubePartition::with_dims(n_dims))));
+        self.cubes.write().unwrap_or_else(unpoison).entry(id).or_insert_with(|| Arc::new(RwLock::new(CubePartition::with_dims(n_dims))));
     }
 
     pub fn cube_destroyed(&self, id: CubeId) {
-        self.cubes.write().expect("storage outer lock poisoned").remove(&id);
+        self.cubes.write().unwrap_or_else(unpoison).remove(&id);
     }
 
     /// One-shot capacity reservation for a caller that knows the true
@@ -662,7 +686,7 @@ impl Storage {
     /// `record_and_set_many`'s own per-batch reservation overshooting.
     pub fn reserve_cube(&self, cube: CubeId, additional: usize) {
         let partition_arc = self.partition_or_create(cube);
-        partition_arc.write().expect("cube partition lock poisoned").reserve_exact_additional(additional);
+        partition_arc.write().unwrap_or_else(unpoison).reserve_exact_additional(additional);
     }
 
     /// Removes every stored cell for a cube without removing the cube's
@@ -673,7 +697,7 @@ impl Storage {
     /// longer valid cell-path coordinates for any of them).
     pub fn clear_cube(&self, id: CubeId) {
         if let Some(partition) = self.partition(id) {
-            let mut partition = partition.write().expect("cube partition lock poisoned");
+            let mut partition = partition.write().unwrap_or_else(unpoison);
             partition.clear();
             partition.touch();
         }
@@ -702,7 +726,7 @@ impl Storage {
             return 0;
         }
         let Some(p) = self.partition(cube) else { return 0 };
-        let mut partition = p.write().expect("cube partition lock poisoned");
+        let mut partition = p.write().unwrap_or_else(unpoison);
         // Pruning hint for cold blocks: the leading dimensions that are actually restricted.
         let prefix_ffi: Vec<Vec<u64>> = leaves
             .iter()
@@ -743,8 +767,8 @@ impl Storage {
 
         for (path, old) in &matched {
             let new = f(path, old).filter(|v| !v.is_default());
-            if !partition.locks.is_empty() {
-                for lock in partition.locks.iter_mut().filter(|l| l.covers(path)) {
+            if partition.journals() {
+                for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(path)) {
                     lock.undo_log.push((path.to_vec(), Some(old.clone())));
                 }
             }
@@ -768,7 +792,7 @@ impl Storage {
     /// `HOT_COMPACT_TRIGGER`).
     pub fn shrink_cube(&self, id: CubeId) {
         if let Some(partition) = self.partition(id) {
-            partition.write().expect("cube partition lock poisoned").compact();
+            partition.write().unwrap_or_else(unpoison).compact();
         }
     }
 
@@ -779,7 +803,7 @@ impl Storage {
     /// cost," rather than inferring it indirectly from RSS deltas alone.
     pub fn capacity(&self, cube: CubeId) -> Option<PartitionCapacity> {
         self.partition(cube).map(|p| {
-            let partition = p.read().expect("cube partition lock poisoned");
+            let partition = p.read().unwrap_or_else(unpoison);
             PartitionCapacity {
                 hot_numeric_len: partition.hot.numeric_len(),
                 hot_numeric_capacity: partition.hot.numeric_capacity(),
@@ -801,7 +825,7 @@ impl Storage {
     /// summed.
     pub fn memory(&self, cube: CubeId) -> Option<CubeMemory> {
         self.partition(cube).map(|p| {
-            let partition = p.read().expect("cube partition lock poisoned");
+            let partition = p.read().unwrap_or_else(unpoison);
             CubeMemory {
                 hot_cells: partition.hot.live_len(),
                 cold_cells: partition.cold.as_ref().map_or(0, |c| c.len()),
@@ -812,7 +836,7 @@ impl Storage {
     }
 
     pub fn get(&self, cube: CubeId, path: &[ElementId]) -> Option<CellValue> {
-        self.partition(cube)?.read().expect("cube partition lock poisoned").get_cell(path)
+        self.partition(cube)?.read().unwrap_or_else(unpoison).get_cell(path)
     }
 
     /// Batched form of `get`: reads many paths from the same cube under a
@@ -826,7 +850,7 @@ impl Storage {
     pub fn get_many(&self, cube: CubeId, paths: &[Vec<ElementId>]) -> Vec<Option<CellValue>> {
         match self.partition(cube) {
             Some(p) => {
-                let partition = p.read().expect("cube partition lock poisoned");
+                let partition = p.read().unwrap_or_else(unpoison);
                 let slices: Vec<&[ElementId]> = paths.iter().map(|path| path.as_slice()).collect();
                 partition.get_cells_many(&slices)
             }
@@ -841,7 +865,7 @@ impl Storage {
     /// values only.
     pub fn set(&self, cube: CubeId, path: Vec<ElementId>, value: CellValue) {
         let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         partition.touch();
         if value.is_default() {
             partition.remove_cell(path.as_slice());
@@ -853,20 +877,20 @@ impl Storage {
     /// Unix seconds of the last change to `cube`'s cells, `0` if none is known
     /// (never written, or last written by a version that didn't record it).
     pub fn modified(&self, cube: CubeId) -> u64 {
-        self.partition(cube).map_or(0, |p| p.read().expect("cube partition lock poisoned").modified)
+        self.partition(cube).map_or(0, |p| p.read().unwrap_or_else(unpoison).modified)
     }
 
     pub fn filled_count(&self, cube: CubeId) -> usize {
         let Some(p) = self.partition(cube) else { return 0 };
         {
-            let partition = p.read().expect("cube partition lock poisoned");
+            let partition = p.read().unwrap_or_else(unpoison);
             if !partition.count_dirty {
                 return partition.live_count;
             }
         }
         // A write left the count unsettled (see `CubePartition::count_dirty`): settle it once under
         // the write lock; later calls hit the read-only fast path above until the next such write.
-        let mut partition = p.write().expect("cube partition lock poisoned");
+        let mut partition = p.write().unwrap_or_else(unpoison);
         partition.ensure_count();
         partition.live_count
     }
@@ -892,7 +916,7 @@ impl Storage {
     pub fn iter_cube(&self, cube: CubeId) -> Vec<(CellPath, CellValue)> {
         match self.partition(cube) {
             Some(p) => {
-                let partition = p.read().expect("cube partition lock poisoned");
+                let partition = p.read().unwrap_or_else(unpoison);
                 let (hot_entries, shadowed) = if partition.cold.is_some() {
                     partition.hot.live_entries_and_shadowed()
                 } else {
@@ -959,7 +983,7 @@ impl Storage {
             .collect();
         use rayon::prelude::*;
         let Some(p) = self.partition(cube) else { return identity() };
-        let partition = p.read().expect("cube partition lock poisoned");
+        let partition = p.read().unwrap_or_else(unpoison);
         let (hot_entries, shadowed) = if partition.cold.is_some() {
             partition.hot.live_entries_and_shadowed()
         } else {
@@ -999,7 +1023,7 @@ impl Storage {
     /// Cells shadowed by a newer hot entry or tombstone are skipped, like everywhere else.
     pub fn scan_in_order<F: FnMut(&[ElementId], &CellValue) -> bool>(&self, cube: CubeId, prefix: &[Vec<ElementId>], mut f: F) {
         let Some(p) = self.partition(cube) else { return };
-        let partition = p.read().expect("cube partition lock poisoned");
+        let partition = p.read().unwrap_or_else(unpoison);
         let (hot_entries, shadowed) = if partition.cold.is_some() {
             partition.hot.live_entries_and_shadowed()
         } else {
@@ -1050,11 +1074,11 @@ impl Storage {
     /// it, so this one function is enough to make all of them lock-aware.
     pub fn record_and_set(&self, cube: CubeId, path: Vec<ElementId>, value: CellValue) {
         let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         partition.touch();
-        if !partition.locks.is_empty() {
+        if partition.journals() {
             let old = partition.get_cell(path.as_slice());
-            for lock in partition.locks.iter_mut().filter(|l| l.covers(&path)) {
+            for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
                 lock.undo_log.push((path.clone(), old.clone()));
             }
         }
@@ -1087,7 +1111,7 @@ impl Storage {
     {
         let entries = entries.into_iter();
         let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         // Not every entry is necessarily a genuine insert (some may
         // overwrite an existing path, or clear one back to default), so
         // this can over-reserve slightly -- harmless, and far better than
@@ -1099,9 +1123,9 @@ impl Storage {
             partition.touch();
         }
         for (path, value) in entries {
-            if !partition.locks.is_empty() {
+            if partition.journals() {
                 let old = partition.get_cell(path.as_slice());
-                for lock in partition.locks.iter_mut().filter(|l| l.covers(&path)) {
+                for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
                     lock.undo_log.push((path.clone(), old.clone()));
                 }
             }
@@ -1125,7 +1149,7 @@ impl Storage {
     /// has no single stored value to add to in the first place.
     pub fn add_and_record(&self, cube: CubeId, path: Vec<ElementId>, delta: f64) -> f64 {
         let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         partition.touch();
         let old = partition.get_cell(path.as_slice());
         let old_numeric = match &old {
@@ -1133,8 +1157,8 @@ impl Storage {
             _ => 0.0,
         };
         let new_value = old_numeric + delta;
-        if !partition.locks.is_empty() {
-            for lock in partition.locks.iter_mut().filter(|l| l.covers(&path)) {
+        if partition.journals() {
+            for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
                 lock.undo_log.push((path.clone(), old.clone()));
             }
         }
@@ -1149,7 +1173,7 @@ impl Storage {
     /// Every active lock on a cube, in creation order.
     pub fn locks_for(&self, cube: CubeId) -> Vec<CubeLock> {
         match self.partition(cube) {
-            Some(p) => p.read().expect("cube partition lock poisoned").locks.clone(),
+            Some(p) => p.read().unwrap_or_else(unpoison).locks.clone(),
             None => Vec::new(),
         }
     }
@@ -1161,7 +1185,7 @@ impl Storage {
     /// on). Returns the new lock's wire id.
     pub fn create_lock(&self, cube: CubeId, whole: bool, raw_area: Vec<Vec<ElementId>>, overlap_leaves: Vec<HashSet<ElementId>>) -> u32 {
         let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         let wire_id = partition.next_lock_wire_id;
         partition.next_lock_wire_id += 1;
         partition.locks.push(CubeLock { wire_id, whole, raw_area, overlap_leaves, undo_log: Vec::new() });
@@ -1169,7 +1193,7 @@ impl Storage {
     }
 
     pub fn find_lock(&self, cube: CubeId, lock_wire_id: u32) -> Option<CubeLock> {
-        self.partition(cube)?.read().expect("cube partition lock poisoned").locks.iter().find(|l| l.wire_id == lock_wire_id).cloned()
+        self.partition(cube)?.read().unwrap_or_else(unpoison).locks.iter().find(|l| l.wire_id == lock_wire_id).cloned()
     }
 
     /// Undoes `steps` most-recent writes journaled under a lock (all of
@@ -1181,7 +1205,7 @@ impl Storage {
     /// on this cube (caller maps to `ERROR_CUBE_LOCK_NOT_FOUND`).
     pub fn rollback_lock(&self, cube: CubeId, lock_wire_id: u32, steps: Option<u32>) -> Result<(), LockNotFound> {
         let partition_arc = self.partition(cube).ok_or(LockNotFound)?;
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         let idx = partition.locks.iter().position(|l| l.wire_id == lock_wire_id).ok_or(LockNotFound)?;
 
         let full = steps.unwrap_or(0) == 0;
@@ -1221,7 +1245,7 @@ impl Storage {
     /// cube (caller maps to `ERROR_CUBE_LOCK_NOT_FOUND`).
     pub fn commit_lock(&self, cube: CubeId, lock_wire_id: u32) -> Result<(), LockNotFound> {
         let partition_arc = self.partition(cube).ok_or(LockNotFound)?;
-        let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
         let idx = partition.locks.iter().position(|l| l.wire_id == lock_wire_id).ok_or(LockNotFound)?;
         partition.locks.remove(idx);
         Ok(())
@@ -1236,11 +1260,11 @@ impl Storage {
     /// outer map and every partition in turn, which is fine for a
     /// rare, one-shot operation.
     pub fn snapshot(&self) -> HashMap<CubeId, CubePartition> {
-        let outer = self.cubes.read().expect("storage outer lock poisoned");
+        let outer = self.cubes.read().unwrap_or_else(unpoison);
         outer
             .iter()
             .map(|(&id, partition)| {
-                let mut copy = partition.read().expect("cube partition lock poisoned").clone();
+                let mut copy = partition.read().unwrap_or_else(unpoison).clone();
                 copy.ensure_count(); // never persist an unsettled count
                 (id, copy)
             })
@@ -1655,7 +1679,7 @@ mod tests {
             storage.set(cube, vec![absent], CellValue::Numeric(0.0));
         }
         let p = storage.partition(cube).unwrap();
-        let partition = p.read().unwrap();
+        let partition = p.read().unwrap_or_else(unpoison);
         assert!(partition.hot.total_len() < HOT_COMPACT_TRIGGER, "hot holds {} entries", partition.hot.total_len());
         drop(partition);
         assert_eq!(storage.filled_count(cube), 1);
@@ -1672,7 +1696,8 @@ mod tests {
         storage.shrink_cube(cube); // both into cold
         storage.set(cube, vec![a0, b1], CellValue::String("s".into()));
         storage.set(cube, vec![a1, b1], CellValue::Numeric(4.0));
-        let lock = storage.create_lock(cube, true, Vec::new(), Vec::new());
+        // an area lock over every cell (a whole-cube lock journals nothing: it can't be rolled back)
+        let lock = storage.create_lock(cube, false, vec![vec![a0, a1], vec![b0, b1]], vec![set_of(&[a0, a1]), set_of(&[b0, b1])]);
 
         // Dimension 0 restricted to a0, dimension 1 unrestricted.
         let removed = storage.clear_area(cube, &[Some(set_of(&[a0])), None]);
@@ -1769,6 +1794,28 @@ mod tests {
         storage.commit_lock(cube, lock).unwrap();
         assert_eq!(storage.get(cube, &[e0]), Some(CellValue::Numeric(20.0)));
         assert!(storage.find_lock(cube, lock).is_none());
+    }
+
+    /// A whole-cube lock can't be rolled back, so it journals nothing, through
+    /// every write path; an area lock next to it still does.
+    #[test]
+    fn a_whole_cube_lock_keeps_no_undo_log_and_an_area_lock_still_does() {
+        let storage = Storage::new();
+        let [cube] = fake_ids::<CubeId, 1>();
+        let [e0, e1] = fake_ids::<ElementId, 2>();
+        let whole = storage.create_lock(cube, true, vec![], vec![]);
+        storage.record_and_set(cube, vec![e0], CellValue::Numeric(1.0));
+        storage.record_and_set_many(cube, vec![(vec![e1], CellValue::Numeric(2.0))]);
+        storage.add_and_record(cube, vec![e0], 5.0);
+        storage.clear_area(cube, &[Some(set_of(&[e1]))]);
+        assert!(storage.find_lock(cube, whole).unwrap().undo_log.is_empty());
+
+        let area = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        storage.record_and_set(cube, vec![e0], CellValue::Numeric(9.0));
+        assert_eq!(storage.find_lock(cube, area).unwrap().undo_log.len(), 1);
+        assert!(storage.find_lock(cube, whole).unwrap().undo_log.is_empty());
+        storage.commit_lock(cube, whole).unwrap();
+        assert_eq!(storage.get(cube, &[e0]), Some(CellValue::Numeric(9.0)));
     }
 
     #[test]
@@ -2024,7 +2071,7 @@ mod tests {
 
         let partition_arc = storage.partition(cube).expect("cube must already have a partition");
         {
-            let mut partition = partition_arc.write().expect("cube partition lock poisoned");
+            let mut partition = partition_arc.write().unwrap_or_else(unpoison);
             let e1_ref = partition.hot.index_get(&[e1]).expect("e1 must already be indexed");
             let e2_ref = partition.hot.index_get(&[e2]).expect("e2 must already be indexed");
             // Plant e1's and e2's real CellRefs as decoys inside e0's own
@@ -2057,7 +2104,7 @@ mod tests {
         // entry to begin with).
         storage.set(cube, vec![e0], CellValue::Numeric(0.0)); // clears/removes e0
         assert!(storage.get(cube, &[e0]).is_none());
-        let partition = partition_arc.read().expect("cube partition lock poisoned");
+        let partition = partition_arc.read().unwrap_or_else(unpoison);
         let remaining = partition.hot.index.get(&hash_path(&[e0])).map(|b: &SmallVec<[CellRef; 1]>| b.len()).unwrap_or(0);
         assert_eq!(remaining, 2, "removing e0 must leave its bucket's decoy entries (e1's and e2's) untouched");
     }

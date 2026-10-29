@@ -23,7 +23,7 @@ fn element_error(e: fluxolap_domain::DomainError) -> ApiError {
 /// Runs `f` on a copy of the dimension and stores the copy only if `f`
 /// succeeds, then returns `f`'s elements as DTOs.
 fn with_dimension_copy(db: &Db, dim: u32, f: impl FnOnce(&mut Dimension) -> ApiResult<Vec<ElementId>>) -> ApiResult<Vec<ElementDto>> {
-    let mut dimensions = db.loaded.dimensions.write().expect("dimensions lock poisoned");
+    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     let mut work = dimensions.get(dim_id).expect("just found").clone();
     let ids = f(&mut work)?;
@@ -96,22 +96,23 @@ fn apply_patch(dim: &mut Dimension, id: ElementId, patch: &ElementPatch) -> ApiR
     Ok(())
 }
 
-/// Deletes elements, first clearing the stored cells of the leaf ones in
-/// every cube that uses the dimension (consolidated elements have no
-/// stored cells), so no cell is left pointing at a deleted element.
+/// Deletes elements, first clearing their stored cells in every cube that
+/// uses the dimension, so no cell is left pointing at a deleted element --
+/// matched exactly on the stored element, consolidated ones included: an
+/// attribute cube stores values on consolidated elements too (this used to
+/// clear only the leaves). The files promise it (`FILE_CELLS_CHECKED` in the
+/// engine).
 fn delete_elements(db: &Db, dimensions: &mut DimensionTable, dim_id: DimensionId, ids: &[ElementId]) {
-    let dim = dimensions.get(dim_id).expect("caller resolved it");
-    let leaves: Vec<ElementId> = ids.iter().copied().filter(|&id| dim.children_of(id).is_empty()).collect();
-    if !leaves.is_empty() {
-        let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
-        for (cube_id, cube) in cubes.list_in_database(db.id) {
-            if let Some(d) = cube.dimensions.iter().position(|&x| x == dim_id) {
-                let mut area = vec![None; cube.dimensions.len()];
-                area[d] = Some(leaves.clone());
-                ops::clear_area(dimensions, &db.loaded.storage, cube_id, cube, &area);
-            }
+    let doomed: std::collections::HashSet<ElementId> = ids.iter().copied().collect();
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+    for (cube_id, cube) in cubes.list_in_database(db.id) {
+        for d in (0..cube.dimensions.len()).filter(|&d| cube.dimensions[d] == dim_id) {
+            let mut area = vec![None; cube.dimensions.len()];
+            area[d] = Some(doomed.clone());
+            db.loaded.storage.clear_area(cube_id, &area);
         }
     }
+    drop(cubes);
     dimensions.get_mut(dim_id).expect("caller resolved it").destroy_elements(ids).expect("ids were resolved");
 }
 
@@ -125,7 +126,7 @@ fn delete_elements(db: &Db, dimensions: &mut DimensionTable, dim_id: DimensionId
     responses((status = 200, body = ElementList), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn list(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Query(q): Query<ElementQuery>) -> ApiResult<axum::Json<ElementList>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
     let mut ids: Vec<(u32, ElementId)> = dim
         .list_elements()
@@ -205,7 +206,7 @@ pub async fn update_many(State(state): State<AppState>, Path((db, dim)): Path<(u
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn delete_many(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementDeleteBatch>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().expect("dimensions lock poisoned");
+    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     let dim = dimensions.get(dim_id).expect("just found");
     let mut seen = HashSet::new();
@@ -236,10 +237,10 @@ pub async fn clear(State(state): State<AppState>, Path((db, dim)): Path<(u32, u3
         return Err(ApiError::unprocessable("deleting every element needs `all=true`; use POST .../elements/delete for some"));
     }
     let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().expect("dimensions lock poisoned");
+    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     dimensions.get_mut(dim_id).expect("just found").clear(None);
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     for (cube_id, _) in cubes.list_in_database(db.id).filter(|(_, c)| c.dimensions.contains(&dim_id)) {
         db.loaded.storage.clear_cube(cube_id);
     }
@@ -259,7 +260,7 @@ pub async fn clear(State(state): State<AppState>, Path((db, dim)): Path<(u32, u3
     responses((status = 200, body = ElementDto), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn get(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<axum::Json<ElementDto>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
     Ok(axum::Json(ElementDto::new(dim, element_id(dim, el)?)))
 }
@@ -290,7 +291,7 @@ pub async fn update(State(state): State<AppState>, Path((db, dim, el)): Path<(u3
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn delete(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().expect("dimensions lock poisoned");
+    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     let id = element_id(dimensions.get(dim_id).expect("just found"), el)?;
     delete_elements(&db, &mut dimensions, dim_id, &[id]);

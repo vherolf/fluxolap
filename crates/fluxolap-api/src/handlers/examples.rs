@@ -49,7 +49,7 @@ fn scan(dirs: &[PathBuf]) -> Vec<(String, PathBuf, String, u64)> {
 #[utoipa::path(get, path = "/api/v1/examples", tag = "examples", responses((status = 200, body = ExampleList)))]
 pub async fn list(State(state): State<AppState>, Extension(dirs): Extension<ExampleDirs>) -> axum::Json<ExampleList> {
     let files = scan(&dirs.0);
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let names: HashSet<&str> = databases.list().map(|db| db.name.as_str()).collect();
     let items: Vec<ExampleDto> = files.into_iter().map(|(file, _, name, size)| ExampleDto { loaded: names.contains(name.as_str()), file, name, size }).collect();
     let total = items.len();
@@ -69,7 +69,7 @@ pub async fn import(State(state): State<AppState>, Extension(dirs): Extension<Ex
     let (_, path, _, _) = scan(&dirs.0).into_iter().find(|(f, ..)| *f == file).ok_or_else(not_found)?;
     let bytes = std::fs::read(&path).map_err(|_| not_found())?;
     let id = state.import_database_bytes(&bytes)?;
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
     let location = format!("{PREFIX}/databases/{}", dto.id);
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], axum::Json(dto)))

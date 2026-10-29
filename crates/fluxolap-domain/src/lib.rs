@@ -33,6 +33,12 @@ pub use ids::{CubeId, DatabaseId, DimensionId, ElementId};
 pub struct DatabaseSnapshot {
     pub dimensions: DimensionTable,
     pub cubes: CubeTable,
+    /// Whether the file this came from was written by a version that keeps no
+    /// cells of deleted elements (its own trailing section, see the engine's
+    /// `save_database_file`); a database from an older file is checked once at
+    /// load. Not part of the bincode value.
+    #[serde(skip)]
+    pub cells_checked: bool,
 }
 
 impl DatabaseSnapshot {
