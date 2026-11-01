@@ -574,6 +574,21 @@ impl ColdRun {
         true
     }
 
+    /// Decodes the rows of one restart block (`ri` from `relevant_blocks`) into `f`, in order.
+    pub(crate) fn read_block<F: FnMut(&[ElementId], &CellValue)>(&self, ri: usize, f: &mut F) {
+        let mut path = vec![ElementId::default(); self.n_dims];
+        let end_row = self.restarts.get(ri + 1).map(|r| r.row).unwrap_or(self.len);
+        let mut cursor = Cursor::new(self);
+        cursor.position_at_restart(ri);
+        while cursor.row < end_row && cursor.decode_ids() {
+            for (slot, &id) in path.iter_mut().zip(&cursor.ids) {
+                *slot = ElementId::from(KeyData::from_ffi(id));
+            }
+            f(&path, &cursor.value());
+            cursor.advance();
+        }
+    }
+
     /// Streams every row through `fold` without materializing the cube:
     /// each restart-delimited block is decoded independently in parallel
     /// into one reusable path buffer (no per-row allocation), folded into a

@@ -319,12 +319,10 @@ const HOT_COMPACT_TRIGGER: usize = 2_000_000;
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CubePartition {
     hot: HotTier,
-    /// `None` until the first compaction. No `Arc` needed -- compaction is
-    /// synchronous (on the same write-lock-holding thread that triggered
-    /// it), so a cold run is never shared across threads the way the
-    /// per-cube `Arc<RwLock<CubePartition>>` sharding shares a whole
-    /// partition.
-    cold: Option<cold::ColdRun>,
+    /// `None` until the first compaction. In an `Arc` because a run is immutable once built:
+    /// a `CubeView` keeps reading the run it opened on, without any lock, while a compaction
+    /// replaces it here. Serialized like the plain run: the file format doesn't change.
+    cold: Option<Arc<cold::ColdRun>>,
     /// Number of live cells across both tiers -- exact whenever `count_dirty`
     /// is false. A write that lands on a path hot doesn't know yet can't
     /// tell whether that path already exists in cold without a cold lookup
@@ -573,12 +571,82 @@ impl CubePartition {
         let n_dims = self.n_dims();
         let (mut entries, tombstoned) = self.hot.live_entries_and_tombstoned();
         entries.sort_by(|(a, _), (b, _)| cold::path_ffi_cmp(a, b));
-        let merged = cold::merge(self.cold.as_ref(), &entries, &tombstoned, n_dims);
+        let merged = cold::merge(self.cold.as_deref(), &entries, &tombstoned, n_dims);
         // Compaction resolves every shadow and tombstone, so the count is now exact for free.
         self.live_count = merged.len();
         self.count_dirty = false;
-        self.cold = Some(merged);
+        self.cold = Some(Arc::new(merged));
         self.hot.clear();
+    }
+}
+
+/// `prefix` in the sorted canonical form `ColdRun::relevant_blocks` wants.
+fn prefix_ffi(prefix: &[Vec<ElementId>]) -> Vec<Vec<u64>> {
+    prefix
+        .iter()
+        .map(|ids| {
+            let mut v: Vec<u64> = ids.iter().map(|e| slotmap::Key::data(e).as_ffi()).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect()
+}
+
+/// Hot cells handed out per `CubeView::read_chunk` call, like one cold block.
+const VIEW_HOT_CHUNK: usize = 128;
+
+/// A cube as it was at `Storage::open_view`. Holds no lock, so a reader can take as long as it
+/// wants between two chunks. What it costs instead: the cold run it shares stays in memory until
+/// the view goes, even after a compaction replaced it.
+#[derive(Debug)]
+pub struct CubeView {
+    cold: Option<Arc<cold::ColdRun>>,
+    /// The cold blocks to read, in order (`ColdRun::relevant_blocks`).
+    blocks: Vec<std::ops::Range<usize>>,
+    hot: Vec<(CellPath, CellValue)>,
+    shadowed: std::collections::HashSet<CellPath>,
+}
+
+/// Where a reader of a `CubeView` stands. Starts at the first cell: `CubeViewPosition::default()`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CubeViewPosition {
+    range: usize,
+    /// The next block within `blocks[range]`, relative to its start.
+    block: usize,
+    hot: usize,
+}
+
+impl CubeView {
+    /// Hands the cells of the next chunk (one cold block, or some hot cells) to `f`, in sorted
+    /// order for the cold tier and then the hot tier, and moves `position` on. Cells shadowed by
+    /// a newer hot entry or a tombstone are skipped. False when nothing is left. A chunk may
+    /// yield no cell at all and still return true.
+    pub fn read_chunk<F: FnMut(&[ElementId], &CellValue)>(&self, position: &mut CubeViewPosition, mut f: F) -> bool {
+        if let Some(cold) = &self.cold {
+            while let Some(range) = self.blocks.get(position.range) {
+                let block = range.start + position.block;
+                if block >= range.end {
+                    position.range += 1;
+                    position.block = 0;
+                    continue;
+                }
+                position.block += 1;
+                cold.read_block(block, &mut |path, value| {
+                    if self.shadowed.is_empty() || !self.shadowed.contains(path) {
+                        f(path, value);
+                    }
+                });
+                return true;
+            }
+        }
+        let start = position.hot.min(self.hot.len());
+        let end = (start + VIEW_HOT_CHUNK).min(self.hot.len());
+        position.hot = end;
+        for (path, value) in &self.hot[start..end] {
+            f(path, value);
+        }
+        end > start
     }
 }
 
@@ -972,15 +1040,7 @@ impl Storage {
         F: Fn(&mut A, &[ElementId], &CellValue) + Sync + Send,
         R: Fn(A, A) -> A + Sync + Send,
     {
-        let prefix_ffi: Vec<Vec<u64>> = prefix
-            .iter()
-            .map(|ids| {
-                let mut v: Vec<u64> = ids.iter().map(|e| slotmap::Key::data(e).as_ffi()).collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            })
-            .collect();
+        let prefix_ffi = prefix_ffi(prefix);
         use rayon::prelude::*;
         let Some(p) = self.partition(cube) else { return identity() };
         let partition = p.read().unwrap_or_else(unpoison);
@@ -1030,15 +1090,7 @@ impl Storage {
             (partition.hot.live_entries(), std::collections::HashSet::new())
         };
         if let Some(cold) = &partition.cold {
-            let prefix_ffi: Vec<Vec<u64>> = prefix
-                .iter()
-                .map(|ids| {
-                    let mut v: Vec<u64> = ids.iter().map(|e| slotmap::Key::data(e).as_ffi()).collect();
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                })
-                .collect();
+            let prefix_ffi = prefix_ffi(prefix);
             let mut visit_unshadowed = |path: &[ElementId], value: &CellValue| {
                 if !shadowed.is_empty() && shadowed.contains(path) {
                     true // superseded by a newer hot entry (or deleted): skip, keep going
@@ -1055,6 +1107,23 @@ impl Storage {
                 return;
             }
         }
+    }
+
+    /// A frozen view of a cube for reading it piece by piece, over many calls and without holding
+    /// any lock in between: shares the immutable cold run and copies the hot tier (at most
+    /// `HOT_COMPACT_TRIGGER` cells), so writes, compactions and even the cube's removal after
+    /// this call don't affect it. `prefix` as for `par_fold_cells_in`. `None` for a cube without
+    /// stored cells.
+    pub fn open_view(&self, cube: CubeId, prefix: &[Vec<ElementId>]) -> Option<CubeView> {
+        let p = self.partition(cube)?;
+        let partition = p.read().unwrap_or_else(unpoison);
+        let (hot, shadowed) = if partition.cold.is_some() {
+            partition.hot.live_entries_and_shadowed()
+        } else {
+            (partition.hot.live_entries(), std::collections::HashSet::new())
+        };
+        let blocks = partition.cold.as_ref().map_or_else(Vec::new, |c| c.relevant_blocks(&prefix_ffi(prefix)));
+        Some(CubeView { cold: partition.cold.clone(), blocks, hot, shadowed })
     }
 
     /// Like `set`, but first journals the path's pre-write value into
@@ -2714,5 +2783,114 @@ mod tests {
                 proptest::prop_assert_eq!(got, expected, "iter_cube disagreed with reference model after an op");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cube_view_tests {
+    use super::*;
+    use fluxolap_domain::ids::{CubeId, ElementId};
+    use slotmap::{KeyData, SlotMap};
+
+    fn cube() -> CubeId {
+        let mut cubes: SlotMap<CubeId, ()> = SlotMap::with_key();
+        cubes.insert(())
+    }
+
+    fn elements(n: usize) -> Vec<ElementId> {
+        (1..=n).map(|i| ElementId::from(KeyData::from_ffi((1u64 << 32) | i as u64))).collect()
+    }
+
+    fn read_all(view: &CubeView) -> Vec<(Vec<ElementId>, f64)> {
+        let mut position = CubeViewPosition::default();
+        let mut out = Vec::new();
+        while view.read_chunk(&mut position, |path, value| {
+            if let CellValue::Numeric(v) = value {
+                out.push((path.to_vec(), *v));
+            }
+        }) {}
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn stored(storage: &Storage, id: CubeId) -> Vec<(Vec<ElementId>, f64)> {
+        let mut out: Vec<(Vec<ElementId>, f64)> = storage
+            .iter_cube(id)
+            .into_iter()
+            .filter_map(|(path, value)| if let CellValue::Numeric(v) = value { Some((path.to_vec(), v)) } else { None })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn a_view_holds_the_same_cells_as_the_cube_over_both_tiers() {
+        let storage = Storage::new();
+        let id = cube();
+        let e = elements(600);
+        for (i, a) in e.iter().enumerate() {
+            storage.set(id, vec![*a, e[i % 7]], CellValue::Numeric(i as f64 + 1.0));
+        }
+        storage.shrink_cube(id);
+        storage.set(id, vec![e[5], e[5]], CellValue::Numeric(99.0)); // shadows a cold cell
+        storage.set(id, vec![e[0], e[0]], CellValue::Numeric(0.0)); // deletes one
+        storage.set(id, vec![e[1], e[599]], CellValue::Numeric(7.0)); // new, hot only
+        let view = storage.open_view(id, &[]).unwrap();
+        assert_eq!(read_all(&view), stored(&storage, id));
+    }
+
+    #[test]
+    fn a_view_shows_the_cube_as_it_was_whatever_happens_afterwards() {
+        let storage = Storage::new();
+        let id = cube();
+        let e = elements(300);
+        for (i, a) in e.iter().enumerate() {
+            storage.set(id, vec![*a, e[0]], CellValue::Numeric(i as f64 + 1.0));
+        }
+        storage.shrink_cube(id);
+        storage.set(id, vec![e[1], e[1]], CellValue::Numeric(5.0));
+        let before = stored(&storage, id);
+        let view = storage.open_view(id, &[]).unwrap();
+        storage.set(id, vec![e[2], e[2]], CellValue::Numeric(6.0));
+        storage.set(id, vec![e[3], e[0]], CellValue::Numeric(0.0));
+        storage.shrink_cube(id);
+        storage.cube_destroyed(id);
+        assert_eq!(read_all(&view), before);
+    }
+
+    #[test]
+    fn a_reader_can_stop_and_go_on_where_it_stood() {
+        let storage = Storage::new();
+        let id = cube();
+        let e = elements(1000);
+        for (i, a) in e.iter().enumerate() {
+            storage.set(id, vec![*a], CellValue::Numeric(i as f64 + 1.0));
+        }
+        storage.shrink_cube(id);
+        let view = storage.open_view(id, &[]).unwrap();
+        let mut position = CubeViewPosition::default();
+        let mut chunks = 0;
+        let mut cells = 0;
+        while view.read_chunk(&mut position, |_, _| cells += 1) {
+            chunks += 1;
+        }
+        assert_eq!(cells, 1000);
+        assert!(chunks > 5, "read in pieces, not at once: {chunks}");
+    }
+
+    #[test]
+    fn the_prefix_skips_blocks() {
+        let storage = Storage::new();
+        let id = cube();
+        let e = elements(2000);
+        for (i, a) in e.iter().enumerate() {
+            storage.set(id, vec![*a], CellValue::Numeric(i as f64 + 1.0));
+        }
+        storage.shrink_cube(id);
+        let view = storage.open_view(id, &[vec![e[10]]]).unwrap();
+        let mut position = CubeViewPosition::default();
+        let mut cells = 0;
+        while view.read_chunk(&mut position, |_, _| cells += 1) {}
+        assert!((1..=256).contains(&cells), "only the block(s) of that element: {cells}");
     }
 }
