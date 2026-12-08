@@ -349,7 +349,8 @@ FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
 | `/databases/{db}/dimensions/{dim}/elements/{el}` | `GET`, `PATCH`, `DELETE` |
 | `/databases/{db}/cubes` | `GET` list, `POST` create |
 | `/databases/{db}/cubes/{cube}` | `GET`, `PATCH` rename, `DELETE` |
-| `/databases/{db}/cubes/{cube}/cells` | `GET` page through stored cells; `PUT` batch write; `DELETE` clear all |
+| `/databases/{db}/cubes/{cube}/cells` | `GET` page through stored cells (small cubes: each page skips the cells before it); `PUT` batch write; `DELETE` clear all |
+| `/databases/{db}/cubes/{cube}/cells/export` | `POST` stream the stored cells of an `area` (or of the whole cube), any size: NDJSON, one `[id, …, id, value]` per line, then `{"total": n}`; a consolidated element stands for its base elements, an empty list for all base elements; nothing aggregates |
 | `/databases/{db}/cubes/{cube}/cells/query` | `POST` batch read (`paths` or `area`); `"skip_empty": true` leaves out cells without a value (a sparse area comes back small) |
 | `/databases/{db}/cubes/{cube}/cells/{path}` | `GET`, `PUT` one cell; `path` like `3,17` or `North,Jan` |
 | `/databases/{db}/cubes/{cube}/locks` | `GET` list, `POST` lock an area (or the whole cube) |
@@ -404,6 +405,10 @@ curl -s -X POST $API/databases/0/cubes/3/cells/query -H 'content-type: applicati
 
 curl -s $API/databases/0/cubes/3/cells/Total,Q1
 # -> {"path":[0,2],"value":50.0}
+
+# Every stored cell under Total, streamed (any size): one line per cell, then the count.
+curl -s -X POST $API/databases/0/cubes/3/cells/export -H 'content-type: application/json' -d '{"area": [["Total"], []]}'
+# -> one [region id, month id, value] per line, then {"total":n}
 ```
 
 Measured on a release build, one request each, over HTTP on localhost (Python client):

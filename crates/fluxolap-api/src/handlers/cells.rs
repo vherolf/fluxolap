@@ -7,13 +7,17 @@
 //!   writes stored in one storage call.
 //! - `POST /cells/query` reads many cells (explicit paths or an area).
 //! - `GET /cells` pages through the stored base cells.
+//! - `POST /cells/export` streams the stored cells of an area, one per line.
 //! - `GET`/`PUT /cells/{path}` read/write one cell, path as `3,17,5`.
 
-use crate::dto::{CellDto, CellExportQuery, CellKind, CellList, CellPage, CellQuery, CellValueWrite, CellWriteBatch, Value};
+use crate::dto::{CellDto, CellExportQuery, CellKind, CellList, CellPage, CellQuery, CellStreamQuery, CellValueWrite, CellWriteBatch, Value};
 use crate::error::{ApiError, ApiResult, Json, Path, Query};
 use crate::resolve::{self, cube_id, database, wire_path};
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use slotmap::SecondaryMap;
 use fluxolap_domain::ElementId;
 use fluxolap_engine::{ops, AppState};
 use fluxolap_storage::CellValue;
@@ -68,6 +72,129 @@ pub async fn export(State(state): State<AppState>, Path((db, cube)): Path<(u32, 
         true
     });
     Ok(axum::Json(CellPage { items, next_offset: more.then_some(q.offset + limit) }))
+}
+
+/// Bytes of NDJSON gathered before they are handed to the response.
+const STREAM_CHUNK_BYTES: usize = 1 << 20;
+/// Chunks waiting for the client: how far the export may run ahead of a slow reader.
+const STREAM_CHUNKS_AHEAD: usize = 4;
+
+/// Streams the stored cells of an area as NDJSON: one line per cell, `[id, ..., id, value]` with one element id per cube
+/// dimension and the value a number or a string, then a last line `{"total": n}` -- a reader that doesn't get it has lost
+/// the end of the answer. Without `area`, every stored cell of the cube; with `area`, the stored cells whose element in every
+/// dimension is in its list, a consolidated element standing for its base elements and an empty list for all of the
+/// dimension's base elements. Nothing aggregates (that is `cells/query`).
+///
+/// For reads of any size: the cube is read from a frozen view (`Storage::open_view`) one storage block at a time, written
+/// out while the client reads, and holds no lock while it streams -- writes go on meanwhile and don't show in it. Neither
+/// side holds the whole answer, and nothing is skipped and read again as with `GET /cells`' offsets.
+#[utoipa::path(post, path = "/api/v1/databases/{db}/cubes/{cube}/cells/export", tag = "cells",
+    params(("db" = u32, Path, description = "Database id"), ("cube" = u32, Path, description = "Cube id")), request_body = CellStreamQuery,
+    responses(
+        (status = 200, description = "NDJSON: one `[id, ..., id, value]` per line, then `{\"total\": n}`", content_type = "application/x-ndjson"),
+        (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
+        (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
+    ))]
+pub async fn export_stream(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>, Json(q): Json<CellStreamQuery>) -> ApiResult<Response> {
+    let (view, wire) = {
+        open_cube!(state, db, cube => loaded, dimensions, cube_id, cube);
+        let n = cube.dimensions.len();
+        // Per dimension the elements a cell may have, with their wire ids (copied: a later change of a dimension doesn't
+        // touch a running export).
+        let mut wanted: Vec<Vec<ElementId>> = Vec::with_capacity(n);
+        match &q.area {
+            None => {
+                for &dim_id in &cube.dimensions {
+                    let dim = dimensions.get(dim_id).expect("cube references a live dimension");
+                    wanted.push(dim.list_elements().map(|(id, _)| id).collect());
+                }
+            }
+            Some(groups) => {
+                let resolved = resolve::area(&dimensions, cube, groups)?;
+                for (d, elements) in resolved.into_iter().enumerate() {
+                    let dim = dimensions.get(cube.dimensions[d]).expect("cube references a live dimension");
+                    let mut seen = std::collections::HashSet::new();
+                    let mut leaves = Vec::new();
+                    if elements.is_empty() {
+                        leaves.extend(dim.list_elements().map(|(id, _)| id).filter(|&id| dim.children_of(id).is_empty()));
+                    }
+                    for id in elements {
+                        if dim.children_of(id).is_empty() {
+                            if seen.insert(id) {
+                                leaves.push(id);
+                            }
+                        } else {
+                            leaves.extend(dim.expand_to_base(id).into_iter().map(|(leaf, _)| leaf).filter(|&leaf| seen.insert(leaf)));
+                        }
+                    }
+                    wanted.push(leaves);
+                }
+            }
+        }
+        let mut wire: Vec<SecondaryMap<ElementId, u32>> = Vec::with_capacity(n);
+        for (d, elements) in wanted.iter().enumerate() {
+            let dim = dimensions.get(cube.dimensions[d]).expect("cube references a live dimension");
+            let mut map = SecondaryMap::with_capacity(elements.len());
+            for &id in elements {
+                if let Some(element) = dim.get_element(id) {
+                    map.insert(id, element.wire_id);
+                }
+            }
+            wire.push(map);
+        }
+        let prefix = ops::selective_prefix(&dimensions, cube, |d| wanted[d].clone());
+        (loaded.storage.open_view(cube_id, &prefix), wire)
+    };
+    let kind = q.kind;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(STREAM_CHUNKS_AHEAD);
+    tokio::task::spawn_blocking(move || {
+        let mut buf: Vec<u8> = Vec::with_capacity(STREAM_CHUNK_BYTES + (1 << 16));
+        let mut total: u64 = 0;
+        let mut ids = itoa::Buffer::new();
+        if let Some(view) = view {
+            let mut position = Default::default();
+            loop {
+                let more = view.read_chunk(&mut position, |path, value| {
+                    match (kind, value) {
+                        (Some(CellKind::Numeric), CellValue::String(_)) | (Some(CellKind::String), CellValue::Numeric(_)) => return,
+                        _ => {}
+                    }
+                    let start = buf.len();
+                    buf.push(b'[');
+                    for (d, &element) in path.iter().enumerate() {
+                        let Some(&id) = wire[d].get(element) else {
+                            buf.truncate(start); // not in the area (or a cell left behind by a deleted element)
+                            return;
+                        };
+                        buf.extend_from_slice(ids.format(id).as_bytes());
+                        buf.push(b',');
+                    }
+                    match value {
+                        CellValue::Numeric(v) => serde_json::to_writer(&mut buf, v),
+                        CellValue::String(s) => serde_json::to_writer(&mut buf, s),
+                    }
+                    .expect("writing to a Vec doesn't fail");
+                    buf.extend_from_slice(b"]\n");
+                    total += 1;
+                });
+                if buf.len() >= STREAM_CHUNK_BYTES {
+                    let chunk = Bytes::from(std::mem::replace(&mut buf, Vec::with_capacity(STREAM_CHUNK_BYTES + (1 << 16))));
+                    if tx.blocking_send(chunk).is_err() {
+                        return; // the client went away
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        buf.extend_from_slice(format!("{{\"total\":{total}}}\n").as_bytes());
+        let _ = tx.blocking_send(Bytes::from(buf));
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (Ok::<_, std::convert::Infallible>(chunk), rx))
+    }));
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }
 
 /// Reads many cells: either `paths` (one element list per cell) or an

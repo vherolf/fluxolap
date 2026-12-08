@@ -9,6 +9,10 @@ axum.workspace = true
 tower-http.workspace = true
 serde_json.workspace = true
 utoipa.workspace = true
+tokio.workspace = true
+slotmap.workspace = true
+itoa = "1"
+futures-util = { version = "0.3", default-features = false }
 fluxolap-domain = { path = "../fluxolap-domain" }
 fluxolap-storage = { path = "../fluxolap-storage" }
 fluxolap-error = { path = "../fluxolap-error" }

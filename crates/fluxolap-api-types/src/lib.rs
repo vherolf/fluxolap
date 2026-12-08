@@ -744,6 +744,21 @@ pub struct CellExportQuery {
     pub kind: Option<CellKind>,
 }
 
+/// A streamed export of stored cells (`POST .../cells/export`).
+///
+/// Without `area`, every stored cell of the cube. With `area`, one element
+/// list per dimension: the stored cells whose element in every dimension is
+/// in its list, where a consolidated element stands for its base elements
+/// and an empty list for all of the dimension's base elements.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CellStreamQuery {
+    pub area: Option<Vec<Vec<Ref>>>,
+    /// Only numeric or only string cells.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CellKind>,
+}
+
 /// A read of many cells: either explicit `paths`, or an `area` (one list
 /// of elements per dimension, read as their cartesian product).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

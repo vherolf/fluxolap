@@ -10,6 +10,8 @@ use fluxolap_domain::{CubeId, DatabaseId, DimensionId, DomainError, ElementId};
 use fluxolap_domain::database::DatabaseTable;
 use fluxolap_storage::{CellValue, Storage};
 use fluxolap_error::FluxolapError;
+use slotmap::SecondaryMap;
+use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -732,6 +734,15 @@ pub fn read_cells(dimensions: &DimensionTable, storage: &Storage, cube_id: CubeI
 /// each combination of those is one requested cell (if it was asked for)
 /// that gains `value * product of weights`. Requested cells are keyed by
 /// their slots' mixed-radix number, so no path is ever built per cell.
+///
+/// The scan is the hot loop: it does no allocation and no hashing per
+/// stored cell. A leaf's slots are found in a `SecondaryMap` (an array
+/// indexed by the element's slot index) and come with their offset in the
+/// mixed-radix number already multiplied out. When the requested cells
+/// fill most of the space of slot combinations -- always for an area read,
+/// which asks for the whole cartesian product -- the sums are kept in one
+/// array indexed by that number, without a hash map either; otherwise a
+/// hash map from the number to the requested cell's sum.
 fn sum_consolidated(dimensions: &DimensionTable, storage: &Storage, cube_id: CubeId, cube: &Cube, paths: &[&[ElementId]]) -> Vec<f64> {
     let n = cube.dimensions.len();
     let mut slots: Vec<HashMap<ElementId, usize>> = vec![HashMap::new(); n];
@@ -741,14 +752,19 @@ fn sum_consolidated(dimensions: &DimensionTable, storage: &Storage, cube_id: Cub
             slots[d].entry(e).or_insert(next);
         }
     }
-    // stride[d] = product of the slot counts after d; overflow is impossible
-    // in practice (it would need more requested cells than memory), but
-    // fall back to per-cell reads rather than miscount.
+    // stride[d] = product of the slot counts after d, `space` the product of
+    // all of them; overflow is impossible in practice (it would need more
+    // requested cells than memory), but fall back to per-cell reads rather
+    // than miscount.
     let mut strides = vec![1usize; n];
+    let mut space = slots.last().map_or(1, HashMap::len);
     for d in (0..n.saturating_sub(1)).rev() {
-        match strides[d + 1].checked_mul(slots[d + 1].len()) {
-            Some(s) => strides[d] = s,
-            None => {
+        match (strides[d + 1].checked_mul(slots[d + 1].len()), space.checked_mul(slots[d].len())) {
+            (Some(s), Some(total)) => {
+                strides[d] = s;
+                space = total;
+            }
+            _ => {
                 return paths
                     .iter()
                     .map(|p| match read_cell(dimensions, storage, cube_id, cube, p) {
@@ -760,53 +776,95 @@ fn sum_consolidated(dimensions: &DimensionTable, storage: &Storage, cube_id: Cub
         }
     }
     let key = |path: &[ElementId]| -> usize { path.iter().enumerate().map(|(d, e)| slots[d][e] * strides[d]).sum() };
-    // Distinct requested cells -> accumulator index.
-    let mut target: HashMap<usize, usize> = HashMap::new();
-    let index_of: Vec<usize> = paths
-        .iter()
-        .map(|p| {
-            let next = target.len();
-            *target.entry(key(p)).or_insert(next)
-        })
-        .collect();
+    let keys: Vec<usize> = paths.iter().map(|p| key(p)).collect();
 
-    // leaf -> [(slot, combined weight)] per dimension.
-    let mut feeds: Vec<HashMap<ElementId, Vec<(usize, f64)>>> = vec![HashMap::new(); n];
+    // Where a key's sum goes: the key itself (dense), or the index of its
+    // distinct requested cell (sparse).
+    let dense = space <= keys.len().saturating_mul(2).max(DENSE_SUM_MIN);
+    let mut target: HashMap<usize, usize> = HashMap::new();
+    let index_of: Vec<usize> = if dense {
+        keys.clone()
+    } else {
+        keys.iter()
+            .map(|&k| {
+                let next = target.len();
+                *target.entry(k).or_insert(next)
+            })
+            .collect()
+    };
+    let len = if dense { space } else { target.len() };
+
+    // leaf -> [(slot * stride, combined weight)] per dimension.
+    let mut feeds: Vec<SecondaryMap<ElementId, Feeds>> = Vec::with_capacity(n);
     for (d, &dim_id) in cube.dimensions.iter().enumerate() {
         let dim = dimensions.get(dim_id).expect("cube references a live dimension");
+        let mut map: SecondaryMap<ElementId, Feeds> = SecondaryMap::new();
         for (&e, &slot) in &slots[d] {
             for (leaf, w) in leaf_weights(dim, e) {
-                feeds[d].entry(leaf).or_default().push((slot, w));
+                match map.get_mut(leaf) {
+                    Some(list) => list.push((slot * strides[d], w)),
+                    None => {
+                        map.insert(leaf, smallvec::smallvec![(slot * strides[d], w)]);
+                    }
+                }
             }
         }
+        feeds.push(map);
     }
-    let prefix = selective_prefix(dimensions, cube, |d| feeds[d].keys().copied().collect());
+    let prefix = selective_prefix(dimensions, cube, |d| feeds[d].keys().collect());
 
-    let len = target.len();
+    let add = |acc: &mut Vec<f64>, k: usize, weighted: f64| {
+        if dense {
+            acc[k] += weighted;
+        } else if let Some(&i) = target.get(&k) {
+            acc[i] += weighted;
+        }
+    };
     let sums = storage.par_fold_cells_in(
         cube_id,
         &prefix,
         || vec![0.0f64; len],
         |acc: &mut Vec<f64>, stored_path: &[ElementId], value: &CellValue| {
             let CellValue::Numeric(v) = value else { return };
-            let mut lists: Vec<&[(usize, f64)]> = Vec::with_capacity(n);
-            for (d, leaf) in stored_path.iter().enumerate() {
+            // Usually every dimension feeds exactly one slot: one key, one
+            // weight. Dimensions feeding several (a requested total next to
+            // its own children, say) multiply out below.
+            let (mut k, mut weighted) = (0usize, *v);
+            let mut multi: SmallVec<[&[(usize, f64)]; 4]> = SmallVec::new();
+            for (d, &leaf) in stored_path.iter().enumerate() {
                 match feeds[d].get(leaf) {
-                    Some(list) => lists.push(list),
                     None => return,
+                    Some(list) if list.len() == 1 => {
+                        k += list[0].0;
+                        weighted *= list[0].1;
+                    }
+                    Some(list) => multi.push(list.as_slice()),
                 }
             }
-            // Every combination of this cell's slots: usually one per dimension.
-            let mut stack = vec![(0usize, 0usize, *v)];
-            while let Some((d, k, weighted)) = stack.pop() {
-                if d == n {
-                    if let Some(&i) = target.get(&k) {
-                        acc[i] += weighted;
-                    }
-                    continue;
+            if multi.is_empty() {
+                add(acc, k, weighted);
+                return;
+            }
+            // Odometer over the dimensions with several slots.
+            let mut pos: SmallVec<[usize; 4]> = SmallVec::from_elem(0, multi.len());
+            loop {
+                let (mut kk, mut ww) = (k, weighted);
+                for (j, list) in multi.iter().enumerate() {
+                    kk += list[pos[j]].0;
+                    ww *= list[pos[j]].1;
                 }
-                for &(slot, w) in lists[d] {
-                    stack.push((d + 1, k + slot * strides[d], weighted * w));
+                add(acc, kk, ww);
+                let mut j = 0;
+                loop {
+                    pos[j] += 1;
+                    if pos[j] < multi[j].len() {
+                        break;
+                    }
+                    pos[j] = 0;
+                    j += 1;
+                    if j == multi.len() {
+                        return;
+                    }
                 }
             }
         },
@@ -819,6 +877,13 @@ fn sum_consolidated(dimensions: &DimensionTable, storage: &Storage, cube_id: Cub
     );
     index_of.into_iter().map(|i| sums[i]).collect()
 }
+
+/// The requested slots a leaf rolls up into in one dimension, as (slot * stride, combined weight): usually exactly one.
+type Feeds = SmallVec<[(usize, f64); 1]>;
+
+/// Below this many slot combinations `sum_consolidated` always sums into a
+/// dense array: it costs at most this many `f64`s per fold chunk.
+const DENSE_SUM_MIN: usize = 4096;
 
 /// Batched `write_cell`, applied in input order. Consecutive plain-leaf
 /// writes are buffered and stored with one `Storage::record_and_set_many`
@@ -1180,6 +1245,62 @@ mod tests {
         assert_eq!(batched, one_by_one);
         // Total = L0 + 2 * L1 over both M: (1 + 2) + 2 * (11 + 12) = 49.
         assert_eq!(batched[paths.len() - 1], Some(CellValue::Numeric(49.0)));
+    }
+
+    /// Few requested cells scattered over a large space of slot combinations: `sum_consolidated` keeps the sums in a hash map
+    /// instead of a dense array (the other test's area is small enough for the dense one). Each dimension has 20 groups of three
+    /// leaves; a group's total weighs its first leaf twice, and some requests put a total next to one of its own leaves.
+    #[test]
+    fn read_cells_sparse_request_matches_reading_each_cell() {
+        use fluxolap_domain::cube::CUBE_TYPE_NORMAL;
+        use fluxolap_domain::database::DB_TYPE_NORMAL;
+        use fluxolap_domain::dimension::DIM_TYPE_NORMAL;
+        let mut databases = DatabaseTable::new();
+        let database_id = databases.create("Test", DB_TYPE_NORMAL).unwrap();
+        let mut dims = DimensionTable::new();
+        let mut leaves: Vec<Vec<ElementId>> = Vec::new();
+        let mut totals: Vec<Vec<ElementId>> = Vec::new();
+        let mut dim_ids = Vec::new();
+        for d in 0..3 {
+            let dim_id = dims.create(database_id, &format!("D{d}"), DIM_TYPE_NORMAL).unwrap();
+            let dim = dims.get_mut(dim_id).unwrap();
+            let (mut ls, mut ts) = (Vec::new(), Vec::new());
+            for g in 0..20 {
+                let group: Vec<ElementId> = (0..3).map(|i| dim.create_element(&format!("L{g}_{i}"), 1).unwrap()).collect();
+                let total = dim.create_element(&format!("T{g}"), 1).unwrap();
+                dim.add_children(total, &[(group[0], 2.0), (group[1], 1.0), (group[2], 1.0)]).unwrap();
+                ls.extend(group);
+                ts.push(total);
+            }
+            leaves.push(ls);
+            totals.push(ts);
+            dim_ids.push(dim_id);
+        }
+        let mut cubes = CubeTable::new();
+        let cube_id = cubes.create(database_id, "Cube", dim_ids, CUBE_TYPE_NORMAL).unwrap();
+        let cube = cubes.get(cube_id).unwrap().clone();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 3);
+        for (i, &a) in leaves[0].iter().enumerate() {
+            for (j, &b) in leaves[1].iter().enumerate() {
+                for (k, &c) in leaves[2].iter().enumerate() {
+                    if (i + j + k) % 7 == 0 {
+                        storage.record_and_set(cube_id, vec![a, b, c], CellValue::Numeric((i * 3600 + j * 60 + k + 1) as f64));
+                    }
+                }
+            }
+        }
+        storage.record_and_set(cube_id, vec![leaves[0][0], leaves[1][3], leaves[2][4]], CellValue::String("note".into()));
+        // 40 requests with 20 distinct elements per dimension: 8,000 combinations, far more than twice the requests.
+        let mut paths: Vec<Vec<ElementId>> = Vec::new();
+        for g in 0..20 {
+            paths.push(vec![totals[0][g], totals[1][(g * 3) % 20], totals[2][(g * 7) % 20]]);
+            paths.push(vec![leaves[0][g * 3], totals[1][(g * 3) % 20], totals[2][(g * 7) % 20]]);
+        }
+        let batched = read_cells(&dims, &storage, cube_id, &cube, &paths);
+        let one_by_one: Vec<Option<CellValue>> = paths.iter().map(|p| read_cell(&dims, &storage, cube_id, &cube, p)).collect();
+        assert_eq!(batched, one_by_one);
+        assert!(batched.iter().filter(|v| v.is_some()).count() >= 30, "most requested cells should have stored cells below them");
     }
 
     #[test]

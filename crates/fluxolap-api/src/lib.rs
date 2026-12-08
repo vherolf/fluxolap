@@ -43,7 +43,7 @@ pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
         elements::list, elements::create, elements::upsert, elements::update_many, elements::delete_many, elements::clear,
         elements::get, elements::update, elements::delete,
         cubes::list, cubes::create, cubes::get, cubes::update, cubes::delete,
-        cells::export, cells::query, cells::write_many, cells::clear, cells::get, cells::put,
+        cells::export, cells::export_stream, cells::query, cells::write_many, cells::clear, cells::get, cells::put,
         locks::list, locks::create, locks::get, locks::commit, locks::rollback,
         examples::list, examples::import,
     ),
@@ -54,7 +54,7 @@ pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
         (name = "dimensions", description = "A normal dimension comes with an attribute dimension and cube (`#_<name>_`) and an element in the `#_DIMENSION_` system dimension; they are renamed and deleted with it."),
         (name = "elements", description = "Batch-first: `POST` (create), `PUT` (upsert by name), `PATCH` (update) on the collection and `POST .../elements/delete` work on many elements at once, all-or-nothing."),
         (name = "cubes"),
-        (name = "cells", description = "Batch-first: `PUT /cells` writes and `POST /cells/query` reads many cells per request."),
+        (name = "cells", description = "Batch-first: `PUT /cells` writes and `POST /cells/query` reads many cells per request; `POST /cells/export` streams the stored cells of an area of any size."),
         (name = "locks"),
         (name = "examples", description = "The example database files the server offers to import (see `FLUXOLAP_EXAMPLES`), for clients that can't upload a file from the server's disk."),
     )
@@ -127,6 +127,7 @@ pub fn router_with(state: AppState, options: Options) -> Router {
         .route(&format!("{db}/cubes/:cube"), get(cubes::get).patch(cubes::update).delete(cubes::delete))
         .route(&format!("{db}/cubes/:cube/cells"), get(cells::export).put(cells::write_many).delete(cells::clear))
         .route(&format!("{db}/cubes/:cube/cells/query"), post(cells::query))
+        .route(&format!("{db}/cubes/:cube/cells/export"), post(cells::export_stream))
         .route(&format!("{db}/cubes/:cube/cells/:path"), get(cells::get).put(cells::put))
         .route(&format!("{db}/cubes/:cube/locks"), get(locks::list).post(locks::create))
         .route(&format!("{db}/cubes/:cube/locks/:lock"), get(locks::get))
