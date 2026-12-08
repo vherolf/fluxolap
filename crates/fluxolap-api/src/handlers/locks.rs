@@ -19,8 +19,8 @@ use fluxolap_error::FluxolapError;
     responses((status = 200, body = LockList), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn list(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>) -> ApiResult<axum::Json<LockList>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube)?;
     let cube = cubes.get(id).expect("just found");
     let items: Vec<LockDto> = db.loaded.storage.locks_for(id).iter().map(|l| LockDto::new(&dimensions, cube, l)).collect();
@@ -38,8 +38,8 @@ pub async fn list(State(state): State<AppState>, Path((db, cube)): Path<(u32, u3
     ))]
 pub async fn create(State(state): State<AppState>, Path((db_wire, cube_wire)): Path<(u32, u32)>, Json(req): Json<LockCreate>) -> ApiResult<impl IntoResponse> {
     let db = database(&state, db_wire)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube_wire)?;
     let cube = cubes.get(id).expect("just found");
     let (whole, raw_area, leaves) = match &req.area {
@@ -66,8 +66,8 @@ pub async fn create(State(state): State<AppState>, Path((db_wire, cube_wire)): P
     responses((status = 200, body = LockDto), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn get(State(state): State<AppState>, Path((db, cube, lock)): Path<(u32, u32, u32)>) -> ApiResult<axum::Json<LockDto>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube)?;
     let found = db.loaded.storage.find_lock(id, lock).ok_or_else(FluxolapError::cube_lock_not_found)?;
     Ok(axum::Json(LockDto::new(&dimensions, cubes.get(id).expect("just found"), &found)))
@@ -79,7 +79,7 @@ pub async fn get(State(state): State<AppState>, Path((db, cube, lock)): Path<(u3
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn commit(State(state): State<AppState>, Path((db, cube, lock)): Path<(u32, u32, u32)>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let id = cube_id(&db.loaded.cubes.read().expect("cubes lock poisoned"), db.id, cube)?;
+    let id = cube_id(&db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison), db.id, cube)?;
     db.loaded.storage.commit_lock(id, lock).map_err(|_| FluxolapError::cube_lock_not_found())?;
     db.loaded.mark_dirty();
     Ok(StatusCode::NO_CONTENT)
@@ -97,7 +97,7 @@ pub async fn commit(State(state): State<AppState>, Path((db, cube, lock)): Path<
     ))]
 pub async fn rollback(State(state): State<AppState>, Path((db, cube, lock)): Path<(u32, u32, u32)>, Query(q): Query<RollbackQuery>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let id = cube_id(&db.loaded.cubes.read().expect("cubes lock poisoned"), db.id, cube)?;
+    let id = cube_id(&db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison), db.id, cube)?;
     let found = db.loaded.storage.find_lock(id, lock).ok_or_else(FluxolapError::cube_lock_not_found)?;
     if found.whole {
         return Err(FluxolapError::cube_blocked_by_lock("a whole-cube lock can't be rolled back, only committed").into());

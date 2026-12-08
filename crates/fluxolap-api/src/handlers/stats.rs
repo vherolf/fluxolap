@@ -79,15 +79,15 @@ pub fn collect_stats(state: &AppState, requests: RequestStats, uptime_secs: u64)
     let mut totals = TotalStats::default();
     let mut databases = Vec::new();
     {
-        let registry = state.databases.read().expect("databases lock poisoned");
-        let loaded = state.loaded.read().expect("loaded lock poisoned");
+        let registry = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let loaded = state.loaded.read().unwrap_or_else(fluxolap_storage::unpoison);
         for id in registry.list_ids() {
             let Some(db) = registry.get(id) else { continue };
             let mut stats = DatabaseStats { id: db.wire_id, name: db.name.clone(), loaded: false, dimensions: 0, elements: 0, cells: 0, bytes: 0, cubes: Vec::new() };
             if let Some(ld) = loaded.get(&id) {
                 stats.loaded = true;
-                let dimensions = ld.dimensions.read().expect("dimensions lock poisoned");
-                let cubes = ld.cubes.read().expect("cubes lock poisoned");
+                let dimensions = ld.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+                let cubes = ld.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
                 for dim in dimensions.list_in_database(id) {
                     stats.dimensions += 1;
                     stats.elements += dim.element_count();

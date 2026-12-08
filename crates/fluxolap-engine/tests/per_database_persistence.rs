@@ -407,8 +407,8 @@ fn a_dimensions_modification_time_survives_unload_and_reload() {
 
 /// Rewrites the per-database file in `dir` to end after the cells tuple and
 /// `keep` of the trailing sections (0: before any modification time existed,
-/// 1: with the cubes' times, before the dimensions' existed) -- what an older
-/// version wrote.
+/// 1: with the cubes' times, before the dimensions' existed; the format flags
+/// behind them go as well) -- what an older version wrote.
 fn truncate_database_file(dir: &std::path::Path, keep: usize) {
     use std::io::{Read, Write};
     use fluxolap_domain::{CubeId, DatabaseIdentity, DatabaseSnapshot, DimensionId};
@@ -424,7 +424,9 @@ fn truncate_database_file(dir: &std::path::Path, keep: usize) {
     ends.push(cursor.position() as usize);
     let dimensions: HashMap<DimensionId, u64> = bincode::deserialize_from(&mut cursor).unwrap();
     assert_eq!(dimensions.len(), 2, "both dimensions have a time");
-    assert_eq!(cursor.position() as usize, bytes.len(), "the dimensions' times are the file's last value");
+    let flags: u32 = bincode::deserialize_from(&mut cursor).unwrap();
+    assert_eq!(flags, 1, "then the format flags");
+    assert_eq!(cursor.position() as usize, bytes.len(), "the format flags are the file's last value");
 
     bytes.truncate(ends[keep]);
     let mut encoder = zstd::Encoder::new(std::fs::File::create(&path).unwrap(), 0).unwrap();

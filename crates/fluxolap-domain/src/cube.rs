@@ -96,6 +96,11 @@ impl CubeTable {
         Ok(())
     }
 
+    /// Every cube with its id, of all databases in this table.
+    pub fn iter(&self) -> impl Iterator<Item = (CubeId, &Cube)> {
+        self.cubes.iter()
+    }
+
     pub fn get(&self, id: CubeId) -> Option<&Cube> {
         self.cubes.get(id)
     }

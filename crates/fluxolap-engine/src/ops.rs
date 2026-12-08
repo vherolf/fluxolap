@@ -381,6 +381,197 @@ pub fn write_cell(
     write_cell_with_limit(dimensions, storage, cube_id, cube, path, raw_value, splash_cell_limit())
 }
 
+/// How a write onto a consolidated coordinate is distributed onto its base cells (Palo/Jedox's splash modes). A write onto
+/// a base cell sets it in every mode except `AddEach` (adds) and `Percent` (changes by a percentage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplashMode {
+    /// The default (`#`): stored base cells scaled to the target; an empty area filled evenly by weight.
+    Proportional,
+    /// `!`: every base cell of the area set to the value.
+    SetEach,
+    /// `!!`: the value added to every base cell of the area.
+    AddEach,
+    /// Every base cell set to target / (sum of the combined weights), stored or not, so the total reads back as the target.
+    Equal,
+    /// Every stored base cell changed by the value in percent (`10` = +10 %); empty cells stay empty.
+    Percent,
+}
+
+impl SplashMode {
+    /// The mode's wire number (FFI): 0 proportional, 1 set each, 2 add each, 3 equal, 4 percent.
+    pub fn from_wire(mode: u32) -> Option<SplashMode> {
+        match mode {
+            0 => Some(SplashMode::Proportional),
+            1 => Some(SplashMode::SetEach),
+            2 => Some(SplashMode::AddEach),
+            3 => Some(SplashMode::Equal),
+            4 => Some(SplashMode::Percent),
+            _ => None,
+        }
+    }
+}
+
+/// `write_cell_with_limit` with a splash mode other than the default.
+#[allow(clippy::too_many_arguments)]
+pub fn write_cell_mode(
+    dimensions: &DimensionTable,
+    storage: &Storage,
+    cube_id: CubeId,
+    cube: &Cube,
+    path: Vec<ElementId>,
+    raw_value: String,
+    mode: SplashMode,
+    limit: usize,
+) -> Result<(), FluxolapError> {
+    if mode == SplashMode::Proportional {
+        return write_cell_with_limit(dimensions, storage, cube_id, cube, path, raw_value, limit);
+    }
+    let value: f64 = raw_value.parse().map_err(|_| FluxolapError::invalid_coordinates(format!("the value of a {mode:?} write must be numeric")))?;
+    let numeric = |c: Option<CellValue>| match c {
+        Some(CellValue::Numeric(v)) => v,
+        _ => 0.0,
+    };
+    if is_leaf_path(dimensions, cube, &path) {
+        let new = match mode {
+            SplashMode::AddEach => numeric(storage.get(cube_id, &path)) + value,
+            SplashMode::Percent => numeric(storage.get(cube_id, &path)) * (1.0 + value / 100.0),
+            _ => value,
+        };
+        storage.record_and_set(cube_id, path, CellValue::Numeric(new));
+        return Ok(());
+    }
+    let per_dim_weights: Vec<HashMap<ElementId, f64>> = cube
+        .dimensions
+        .iter()
+        .zip(path.iter())
+        .map(|(&did, &eid)| leaf_weights(dimensions.get(did).expect("cube references a live dimension"), eid))
+        .collect();
+    if mode == SplashMode::Percent {
+        let leaves: Vec<Option<HashSet<ElementId>>> = per_dim_weights.iter().map(|w| Some(w.keys().copied().collect())).collect();
+        let factor = 1.0 + value / 100.0;
+        storage.rewrite_area(cube_id, &leaves, |_, old| match old {
+            CellValue::Numeric(v) => Some(CellValue::Numeric(v * factor)),
+            other => Some(other.clone()),
+        });
+        return Ok(());
+    }
+    let per_dim: Vec<Vec<ElementId>> = per_dim_weights.iter().map(|w| w.keys().copied().collect()).collect();
+    let each = match mode {
+        SplashMode::Equal => {
+            let weight_sum: f64 = per_dim_weights.iter().map(|w| w.values().sum::<f64>()).product();
+            if weight_sum == 0.0 {
+                return Err(FluxolapError::splash_not_possible("sum of weights is 0.0, cannot splash"));
+            }
+            value / weight_sum
+        }
+        _ => value,
+    };
+    for_each_base_chunk(&per_dim, limit, |paths| {
+        let cells: Vec<(Vec<ElementId>, CellValue)> = paths
+            .into_iter()
+            .map(|p| {
+                let v = if mode == SplashMode::AddEach { numeric(storage.get(cube_id, &p)) + each } else { each };
+                (p, CellValue::Numeric(v))
+            })
+            .collect();
+        storage.record_and_set_many(cube_id, cells);
+    })
+}
+
+/// Copies one slice of a cube onto another: every stored cell whose element in dimension `dim_index` (the position in the
+/// cube) is `from` is written to the same path with `to` there, numeric values times `factor` (strings as they are). The
+/// target slice is cleared first, so the result is exactly the source slice. Both elements must be leaves of that dimension
+/// and differ. The planning copy of a version ("Budget 2027 = Actual 2026 + 5 %"). Returns the number of cells written.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_slice(
+    dimensions: &DimensionTable,
+    storage: &Storage,
+    cube_id: CubeId,
+    cube: &Cube,
+    dim_index: usize,
+    from: ElementId,
+    to: ElementId,
+    factor: f64,
+) -> Result<usize, FluxolapError> {
+    let did = *cube.dimensions.get(dim_index).ok_or_else(|| FluxolapError::invalid_coordinates("no such dimension position in the cube"))?;
+    let dim = dimensions.get(did).expect("cube references a live dimension");
+    for e in [from, to] {
+        if dim.get_element(e).is_none() || !dim.children_of(e).is_empty() {
+            return Err(FluxolapError::invalid_coordinates("a slice copy needs two base elements of the dimension"));
+        }
+    }
+    if from == to {
+        return Err(FluxolapError::invalid_coordinates("a slice can't be copied onto itself"));
+    }
+    let cells: Vec<(Vec<ElementId>, CellValue)> = storage.par_fold_cells(
+        cube_id,
+        Vec::new,
+        |acc: &mut Vec<(Vec<ElementId>, CellValue)>, path: &[ElementId], value: &CellValue| {
+            if path.get(dim_index) == Some(&from) {
+                let mut target = path.to_vec();
+                target[dim_index] = to;
+                let v = match value {
+                    CellValue::Numeric(x) => CellValue::Numeric(x * factor),
+                    other => other.clone(),
+                };
+                acc.push((target, v));
+            }
+        },
+        |mut a, b| {
+            a.extend(b);
+            a
+        },
+    );
+    let mut area: Vec<Option<HashSet<ElementId>>> = vec![None; cube.dimensions.len()];
+    area[dim_index] = Some(HashSet::from([to]));
+    storage.clear_area(cube_id, &area);
+    let written = cells.len();
+    let mut cells = cells.into_iter();
+    loop {
+        let chunk: Vec<_> = cells.by_ref().take(SPLASH_WRITE_CHUNK).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        storage.record_and_set_many(cube_id, chunk);
+    }
+    Ok(written)
+}
+
+/// Calls `write` with every base path of the area (the leaf cross product of `per_dim`), in chunks of
+/// `SPLASH_WRITE_CHUNK`; refused when the area has more than `limit` base cells.
+fn for_each_base_chunk(per_dim: &[Vec<ElementId>], limit: usize, mut write: impl FnMut(Vec<Vec<ElementId>>)) -> Result<(), FluxolapError> {
+    let cells = product_size(per_dim);
+    if cells.is_none_or(|n| n > limit) {
+        let count = cells.map_or_else(|| "more than 2^64".to_string(), |n| n.to_string());
+        return Err(FluxolapError::splash_not_possible(format!(
+            "this splash would write {count} base cells, more than the limit of {limit}"
+        )));
+    }
+    let n = cells.expect("checked above");
+    if n == 0 {
+        return Ok(());
+    }
+    let mut index = vec![0usize; per_dim.len()];
+    let mut remaining = n;
+    while remaining > 0 {
+        let chunk_len = remaining.min(SPLASH_WRITE_CHUNK);
+        let mut chunk: Vec<Vec<ElementId>> = Vec::with_capacity(chunk_len);
+        for _ in 0..chunk_len {
+            chunk.push(index.iter().enumerate().map(|(d, &i)| per_dim[d][i]).collect());
+            for d in (0..index.len()).rev() {
+                index[d] += 1;
+                if index[d] < per_dim[d].len() {
+                    break;
+                }
+                index[d] = 0;
+            }
+        }
+        write(chunk);
+        remaining -= chunk_len;
+    }
+    Ok(())
+}
+
 /// `write_cell` with an explicit splash limit instead of the process-wide one.
 pub fn write_cell_with_limit(
     dimensions: &DimensionTable,
@@ -418,22 +609,26 @@ pub fn write_cell_with_limit(
     }
 
     let prefix = selective_prefix(dimensions, cube, |d| per_dim_weights[d].keys().copied().collect());
-    let old_sum: f64 = storage.par_fold_cells_in(
+    let combined_weight = |stored_path: &[ElementId]| -> Option<f64> {
+        let mut combined = 1.0;
+        for (d, elem) in stored_path.iter().enumerate() {
+            combined *= *per_dim_weights[d].get(elem)?;
+        }
+        Some(combined)
+    };
+    // (weighted sum, number of numeric cells, sum of their combined weights)
+    let (old_sum, old_count, old_weights): (f64, usize, f64) = storage.par_fold_cells_in(
         cube_id,
         &prefix,
-        || 0.0f64,
-        |acc: &mut f64, stored_path: &[ElementId], value: &CellValue| {
+        || (0.0f64, 0usize, 0.0f64),
+        |acc: &mut (f64, usize, f64), stored_path: &[ElementId], value: &CellValue| {
             let CellValue::Numeric(v) = value else { return };
-            let mut combined_weight = 1.0;
-            for (d, elem) in stored_path.iter().enumerate() {
-                match per_dim_weights[d].get(elem) {
-                    Some(&w) => combined_weight *= w,
-                    None => return,
-                }
-            }
-            *acc += v * combined_weight;
+            let Some(w) = combined_weight(stored_path) else { return };
+            acc.0 += v * w;
+            acc.1 += 1;
+            acc.2 += w;
         },
-        |a, b| a + b,
+        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
     );
 
     if old_sum != 0.0 {
@@ -441,6 +636,23 @@ pub fn write_cell_with_limit(
         storage.rewrite_area(cube_id, &leaves, |_, value| match value {
             CellValue::Numeric(v) => Some(CellValue::Numeric(v * factor)),
             CellValue::String(_) => None,
+        });
+        return Ok(());
+    }
+
+    // Stored cells that sum to 0 (+5 and -5, or a weight of -1) can't be
+    // scaled. They used to be taken for an empty area, and every base cell of
+    // the area was overwritten with `target / weight_sum`. Now only the stored
+    // cells get `target / (sum of their combined weights)`, so the aggregate
+    // reads back as `target` and no other base cell is written.
+    if old_count > 0 {
+        if old_weights == 0.0 {
+            return Err(FluxolapError::splash_not_possible("the stored values sum to 0 and their weights cancel out, cannot splash"));
+        }
+        let value = target / old_weights;
+        storage.rewrite_area(cube_id, &leaves, |path, old| match old {
+            CellValue::Numeric(_) if combined_weight(path).is_some() => Some(CellValue::Numeric(value)),
+            _ => Some(old.clone()),
         });
         return Ok(());
     }
@@ -753,6 +965,127 @@ mod tests {
         assert_eq!(at(&[total, top]), None);
         assert_eq!(storage.filled_count(cube_id), 1);
         assert_eq!(at(&[l[2], m[0]]), Some(CellValue::Numeric(7.0)));
+    }
+
+    /// Stored cells that sum to 0 are not an empty area: only they are set (to
+    /// target / the sum of their weights), no other base cell is written.
+    #[test]
+    fn splash_over_stored_cells_that_sum_to_zero_sets_only_those_cells() {
+        let (dims, cube_id, cube, l, m, total, top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[2], m[0]], CellValue::Numeric(7.0)); // outside the area
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(4.0)); // weight 1
+        storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(-2.0)); // weight 2: the area sums to 0
+        let at = |p: &[ElementId]| read_cell(&dims, &storage, cube_id, &cube, p);
+
+        write_cell(&dims, &storage, cube_id, &cube, vec![total, top], "30".into()).unwrap();
+        assert_eq!(at(&[total, top]), Some(CellValue::Numeric(30.0)));
+        assert_eq!(at(&[l[0], m[0]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(at(&[l[1], m[0]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(at(&[l[0], m[1]]), None, "an empty base cell stays empty");
+        assert_eq!(at(&[l[1], m[1]]), None);
+        assert_eq!(at(&[l[2], m[0]]), Some(CellValue::Numeric(7.0)));
+        assert_eq!(storage.filled_count(cube_id), 3);
+    }
+
+    /// +5 and +5 under weights +1 and -1: the values sum to 0 and so do the
+    /// weights, nothing can be distributed -- refused, nothing written.
+    #[test]
+    fn splash_over_cells_whose_weights_cancel_out_is_refused() {
+        let (mut dims, cube_id, cube, l, m, _total, _top) = splash_fixture();
+        let dim = dims.get_mut(cube.dimensions[0]).unwrap();
+        let net = dim.create_element("Net", 1).unwrap();
+        dim.add_children(net, &[(l[0], 1.0), (l[1], -1.0)]).unwrap();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(5.0));
+        storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(5.0));
+
+        assert!(write_cell(&dims, &storage, cube_id, &cube, vec![net, m[0]], "8".into()).is_err());
+        assert_eq!(read_cell(&dims, &storage, cube_id, &cube, &[l[0], m[0]]), Some(CellValue::Numeric(5.0)));
+        assert_eq!(read_cell(&dims, &storage, cube_id, &cube, &[l[1], m[0]]), Some(CellValue::Numeric(5.0)));
+        assert_eq!(storage.filled_count(cube_id), 2);
+    }
+
+    fn num(v: Option<CellValue>) -> f64 {
+        match v {
+            Some(CellValue::Numeric(x)) => x,
+            other => panic!("expected a number, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn splash_modes_set_add_equal_and_percent() {
+        let (dims, cube_id, cube, l, m, total, top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[2], m[0]], CellValue::Numeric(7.0)); // outside the area
+        let at = |p: &[ElementId]| read_cell(&dims, &storage, cube_id, &cube, p);
+        let write = |mode, v: &str| write_cell_mode(&dims, &storage, cube_id, &cube, vec![total, top], v.into(), mode, 1000);
+
+        write(SplashMode::SetEach, "5").unwrap(); // all four base cells 5: 5 + 5 + 2*5 + 2*5
+        assert_eq!(at(&[l[1], m[1]]), Some(CellValue::Numeric(5.0)));
+        assert_eq!(num(at(&[total, top])), 30.0);
+
+        write(SplashMode::AddEach, "1").unwrap();
+        assert_eq!(at(&[l[0], m[0]]), Some(CellValue::Numeric(6.0)));
+        assert_eq!(num(at(&[total, top])), 36.0);
+
+        write(SplashMode::Equal, "60").unwrap(); // 60 / ((1 + 2) * (1 + 1)) in every base cell
+        assert_eq!(at(&[l[0], m[1]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(num(at(&[total, top])), 60.0);
+
+        write(SplashMode::Percent, "10").unwrap();
+        assert!((num(at(&[total, top])) - 66.0).abs() < 1e-9);
+        assert_eq!(at(&[l[2], m[0]]), Some(CellValue::Numeric(7.0)), "outside the area untouched");
+    }
+
+    #[test]
+    fn percent_leaves_empty_cells_empty_and_modes_work_on_a_base_cell() {
+        let (dims, cube_id, cube, l, m, total, top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(10.0));
+        write_cell_mode(&dims, &storage, cube_id, &cube, vec![total, top], "50".into(), SplashMode::Percent, 1000).unwrap();
+        assert_eq!(storage.get(cube_id, &[l[0], m[0]]), Some(CellValue::Numeric(15.0)));
+        assert_eq!(storage.filled_count(cube_id), 1);
+
+        write_cell_mode(&dims, &storage, cube_id, &cube, vec![l[0], m[0]], "5".into(), SplashMode::AddEach, 1000).unwrap();
+        assert_eq!(storage.get(cube_id, &[l[0], m[0]]), Some(CellValue::Numeric(20.0)));
+        write_cell_mode(&dims, &storage, cube_id, &cube, vec![l[0], m[0]], "3".into(), SplashMode::SetEach, 1000).unwrap();
+        assert_eq!(storage.get(cube_id, &[l[0], m[0]]), Some(CellValue::Numeric(3.0)));
+    }
+
+    #[test]
+    fn a_splash_over_the_limit_is_refused_and_writes_nothing() {
+        let (dims, cube_id, cube, _l, _m, total, top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        assert!(write_cell_mode(&dims, &storage, cube_id, &cube, vec![total, top], "1".into(), SplashMode::SetEach, 3).is_err());
+        assert_eq!(storage.filled_count(cube_id), 0);
+    }
+
+    #[test]
+    fn copy_slice_copies_with_a_factor_and_replaces_the_target_slice() {
+        let (dims, cube_id, cube, l, m, total, _top) = splash_fixture();
+        let storage = Storage::default();
+        storage.cube_created(cube_id, 2);
+        storage.record_and_set(cube_id, vec![l[0], m[0]], CellValue::Numeric(4.0));
+        storage.record_and_set(cube_id, vec![l[0], m[1]], CellValue::Numeric(5.0));
+        storage.record_and_set(cube_id, vec![l[2], m[0]], CellValue::Numeric(99.0)); // replaced
+        storage.record_and_set(cube_id, vec![l[2], m[1]], CellValue::Numeric(98.0)); // replaced
+
+        assert_eq!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[0], l[2], 2.0).unwrap(), 2);
+        assert_eq!(storage.get(cube_id, &[l[2], m[0]]), Some(CellValue::Numeric(8.0)));
+        assert_eq!(storage.get(cube_id, &[l[2], m[1]]), Some(CellValue::Numeric(10.0)));
+        assert_eq!(storage.get(cube_id, &[l[0], m[0]]), Some(CellValue::Numeric(4.0)), "the source stays");
+
+        storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(1.0));
+        assert_eq!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[1], l[2], 1.0).unwrap(), 1);
+        assert_eq!(storage.get(cube_id, &[l[2], m[1]]), None, "the target slice is exactly the source's");
+        assert!(copy_slice(&dims, &storage, cube_id, &cube, 0, total, l[2], 1.0).is_err(), "not from a consolidation");
+        assert!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[2], l[2], 1.0).is_err(), "not onto itself");
     }
 
     #[test]

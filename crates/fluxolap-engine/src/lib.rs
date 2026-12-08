@@ -7,4 +7,4 @@ pub mod ops;
 pub mod provision;
 mod state;
 
-pub use state::{read_database_name, AppState, LoadedDatabase};
+pub use state::{read_database_name, AppState, LoadedDatabase, DATABASE_IN_USE};

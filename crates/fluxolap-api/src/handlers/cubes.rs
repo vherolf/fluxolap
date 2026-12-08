@@ -13,8 +13,8 @@ use fluxolap_engine::{ops, AppState};
     responses((status = 200, body = CubeList), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn list(State(state): State<AppState>, Path(db): Path<u32>, Query(q): Query<CubeQuery>, Query(page): Query<PageQuery>) -> ApiResult<axum::Json<CubeList>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dimension = q.dimension.map(|wire| dimensions.find_by_wire_id(db.id, wire));
     let mut items: Vec<CubeDto> = cubes
         .list_in_database(db.id)
@@ -39,10 +39,10 @@ pub async fn list(State(state): State<AppState>, Path(db): Path<u32>, Query(q): 
     ))]
 pub async fn create(State(state): State<AppState>, Path(db_wire): Path<u32>, Json(req): Json<CubeCreate>) -> ApiResult<impl IntoResponse> {
     let db = database(&state, db_wire)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_ids = req.dimensions.iter().enumerate().map(|(i, r)| dimension_ref(&dimensions, db.id, r).map_err(|e| e.at(i))).collect::<ApiResult<Vec<_>>>()?;
     let n_dims = dim_ids.len();
-    let mut cubes = db.loaded.cubes.write().expect("cubes lock poisoned");
+    let mut cubes = db.loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cubes.create(db.id, &req.name, dim_ids, req.cube_type.cube_raw()).map_err(ops::map_cube_error)?;
     db.loaded.storage.cube_created(id, n_dims);
     let dto = CubeDto::new(&dimensions, cubes.get(id).expect("just created"), 0, 0);
@@ -58,8 +58,8 @@ pub async fn create(State(state): State<AppState>, Path(db_wire): Path<u32>, Jso
     responses((status = 200, body = CubeDto), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn get(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>) -> ApiResult<axum::Json<CubeDto>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let cubes = db.loaded.cubes.read().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube)?;
     Ok(axum::Json(CubeDto::new(&dimensions, cubes.get(id).expect("just found"), db.loaded.storage.filled_count(id), db.loaded.storage.modified(id))))
 }
@@ -74,8 +74,8 @@ pub async fn get(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32
     ))]
 pub async fn update(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>, Json(req): Json<CubeUpdate>) -> ApiResult<axum::Json<CubeDto>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().expect("dimensions lock poisoned");
-    let mut cubes = db.loaded.cubes.write().expect("cubes lock poisoned");
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let mut cubes = db.loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube)?;
     if let Some(name) = &req.name {
         cubes.rename(id, name).map_err(ops::map_cube_error)?;
@@ -90,7 +90,7 @@ pub async fn update(State(state): State<AppState>, Path((db, cube)): Path<(u32, 
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
 pub async fn delete(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let mut cubes = db.loaded.cubes.write().expect("cubes lock poisoned");
+    let mut cubes = db.loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = cube_id(&cubes, db.id, cube)?;
     cubes.destroy(id).map_err(ops::map_cube_error)?;
     db.loaded.storage.cube_destroyed(id);

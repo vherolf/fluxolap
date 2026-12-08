@@ -18,7 +18,7 @@ pub struct Db {
 }
 
 pub fn database(state: &AppState, wire_id: u32) -> ApiResult<Db> {
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = databases.find_by_wire_id(wire_id).ok_or_else(FluxolapError::database_not_found)?;
     let loaded = state.resolve_loaded(&databases, id)?;
     Ok(Db { id, loaded })

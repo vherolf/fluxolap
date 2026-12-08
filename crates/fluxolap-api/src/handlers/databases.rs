@@ -17,7 +17,7 @@ pub async fn server() -> axum::Json<ServerDto> {
 /// Lists databases.
 #[utoipa::path(get, path = "/api/v1/databases", tag = "databases", params(NameQuery, PageQuery), responses((status = 200, body = DatabaseList)))]
 pub async fn list(State(state): State<AppState>, Query(name): Query<NameQuery>, Query(page): Query<PageQuery>) -> axum::Json<DatabaseList> {
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let mut items: Vec<DatabaseDto> = databases.list().filter(|db| name.name.as_ref().is_none_or(|n| *n == db.name)).map(DatabaseDto::new).collect();
     items.sort_by_key(|d| d.id);
     let (items, total) = page.apply(items);
@@ -32,7 +32,7 @@ pub async fn list(State(state): State<AppState>, Query(name): Query<NameQuery>, 
 ))]
 pub async fn create(State(state): State<AppState>, Json(req): Json<DatabaseCreate>) -> ApiResult<impl IntoResponse> {
     let id = provision::create_database(&state, &req.name, req.db_type.raw())?;
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dto = DatabaseDto::new(databases.get(id).expect("just created"));
     let location = format!("{PREFIX}/databases/{}", dto.id);
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], axum::Json(dto)))
@@ -44,7 +44,7 @@ pub async fn create(State(state): State<AppState>, Json(req): Json<DatabaseCreat
     (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
 ))]
 pub async fn get(State(state): State<AppState>, Path(db): Path<u32>) -> ApiResult<axum::Json<DatabaseDto>> {
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let id = databases.find_by_wire_id(db).ok_or_else(FluxolapError::database_not_found)?;
     Ok(axum::Json(DatabaseDto::new(databases.get(id).expect("just found"))))
 }
@@ -56,7 +56,7 @@ pub async fn get(State(state): State<AppState>, Path(db): Path<u32>) -> ApiResul
     (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
 ))]
 pub async fn update(State(state): State<AppState>, Path(db): Path<u32>, Json(req): Json<DatabaseUpdate>) -> ApiResult<axum::Json<DatabaseDto>> {
-    let mut databases = state.databases.write().expect("databases lock poisoned");
+    let mut databases = state.databases.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = databases.find_by_wire_id(db).ok_or_else(FluxolapError::database_not_found)?;
     if let Some(name) = &req.name {
         databases.rename(id, name).map_err(ops::map_database_error)?;
@@ -75,7 +75,7 @@ pub async fn update(State(state): State<AppState>, Path(db): Path<u32>, Json(req
     (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
 ))]
 pub async fn delete(State(state): State<AppState>, Path(db): Path<u32>) -> ApiResult<StatusCode> {
-    let mut databases = state.databases.write().expect("databases lock poisoned");
+    let mut databases = state.databases.write().unwrap_or_else(fluxolap_storage::unpoison);
     let id = databases.find_by_wire_id(db).ok_or_else(FluxolapError::database_not_found)?;
     databases.destroy(id).map_err(ops::map_database_error)?;
     drop(databases);
@@ -101,7 +101,7 @@ pub struct DatabaseFile(#[allow(dead_code)] Vec<u8>);
     ))]
 pub async fn import(State(state): State<AppState>, body: axum::body::Bytes) -> ApiResult<impl IntoResponse> {
     let id = state.import_database_bytes(&body)?;
-    let databases = state.databases.read().expect("databases lock poisoned");
+    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
     let location = format!("{PREFIX}/databases/{}", dto.id);
     Ok((StatusCode::CREATED, [(header::LOCATION, location)], axum::Json(dto)))
@@ -116,7 +116,7 @@ pub async fn import(State(state): State<AppState>, body: axum::body::Bytes) -> A
     ))]
 pub async fn export(State(state): State<AppState>, Path(db): Path<u32>) -> ApiResult<impl IntoResponse> {
     let (id, name) = {
-        let databases = state.databases.read().expect("databases lock poisoned");
+        let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
         let id = databases.find_by_wire_id(db).ok_or_else(FluxolapError::database_not_found)?;
         (id, databases.get(id).expect("just found").name.clone())
     };
