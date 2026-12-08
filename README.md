@@ -301,7 +301,7 @@ This builds every crate in the workspace, including the `fluxolap` binary (`crat
 cargo run --release -p fluxolap-server
 ```
 
-Listens on `0.0.0.0:7777`; override with `FLUXOLAP_PORT`. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
+Listens on `0.0.0.0:7777`; override with `FLUXOLAP_HOST` (e.g. `127.0.0.1`: only programs on the same machine) and `FLUXOLAP_PORT`. There is no authentication: whoever reaches the port can read and change every database. Writes stay in memory until `POST /api/v1/save` (or `.../databases/{db}/save`), an unload or a clean shutdown. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
 
 ### Security
 
@@ -335,11 +335,13 @@ FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
 | Resource | Methods |
 |---|---|
 | `/api/v1` | `GET` server name/version |
+| `/save` | `POST` write every changed database and the registry to disk (writes are kept in memory until then, an unload or a clean shutdown) |
 | `/stats` | `GET` memory (the process's RSS, peak, container limit, the machine's memory; estimated memory per database and cube), request counters and contents totals. On Linux, everything is reported; elsewhere, only the RSS |
 | `/databases` | `GET` list, `POST` create |
 | `/databases/{db}` | `GET`, `PATCH` rename, `DELETE` |
 | `/databases/import` | `POST` a database file (`application/octet-stream`); 409 if the name exists |
 | `/databases/{db}/export` | `GET` the database as a file (`.bin.zst`) |
+| `/databases/{db}/save` | `POST` write the database to disk if it changed (`/save`: every loaded database and the registry) |
 | `/examples` | `GET` the example database files the server offers (name, size, already loaded?) |
 | `/examples/{file}/import` | `POST` import one of them; 409 if the name exists |
 | `/databases/{db}/dimensions` | `GET` list, `POST` create |
@@ -349,7 +351,8 @@ FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
 | `/databases/{db}/dimensions/{dim}/elements/{el}` | `GET`, `PATCH`, `DELETE` |
 | `/databases/{db}/cubes` | `GET` list, `POST` create |
 | `/databases/{db}/cubes/{cube}` | `GET`, `PATCH` rename, `DELETE` |
-| `/databases/{db}/cubes/{cube}/cells` | `GET` page through stored cells (small cubes: each page skips the cells before it); `PUT` batch write; `DELETE` clear all |
+| `/databases/{db}/cubes/{cube}/cells` | `GET` page through stored cells (small cubes: each page skips the cells before it); `PUT` batch write (`"mode": "add"` adds to the stored numbers; `"splash": false` stores values as they are, also at consolidated coordinates, as an attribute cube needs); `DELETE` clear all |
+| `/databases/{db}/cubes/{cube}/cells/clear` | `POST` clear the stored cells of an `area` (a consolidated element covers its base elements, an empty list the whole dimension) |
 | `/databases/{db}/cubes/{cube}/cells/export` | `POST` stream the stored cells of an `area` (or of the whole cube), any size: NDJSON, one `[id, …, id, value]` per line, then `{"total": n}`; a consolidated element stands for its base elements, an empty list for all base elements; nothing aggregates |
 | `/databases/{db}/cubes/{cube}/cells/query` | `POST` batch read (`paths` or `area`); `"skip_empty": true` leaves out cells without a value (a sparse area comes back small) |
 | `/databases/{db}/cubes/{cube}/cells/{path}` | `GET`, `PUT` one cell; `path` like `3,17` or `North,Jan` |

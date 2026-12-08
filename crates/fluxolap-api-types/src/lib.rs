@@ -790,6 +790,58 @@ pub struct CellWrite {
 pub struct CellWriteBatch {
     /// Applied in order.
     pub items: Vec<CellWrite>,
+    /// `set` (the default) replaces each cell's value; `add` adds a number
+    /// to the stored one (base cells only, numbers only).
+    #[serde(default, skip_serializing_if = "WriteMode::is_set")]
+    pub mode: WriteMode,
+    /// `false` stores every value as a plain cell at its path, also at a
+    /// consolidated coordinate, without splashing it down to the base
+    /// cells: what an attribute cube needs (an attribute of a consolidated
+    /// element is a fact about that element). Only with `mode` `set`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub splash: bool,
+}
+
+/// How `PUT .../cells` changes a cell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// Replace the value.
+    #[default]
+    Set,
+    /// Add a number to the stored value.
+    Add,
+}
+
+impl WriteMode {
+    pub fn is_set(&self) -> bool {
+        *self == WriteMode::Set
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// What `POST .../cells/clear` clears.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CellClear {
+    /// One element list per dimension, a consolidated element standing for
+    /// its base elements and an empty list for the whole dimension. Without
+    /// `area`, every cell of the cube.
+    pub area: Option<Vec<Vec<Ref>>>,
+}
+
+/// The answer of `POST .../cells/clear`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ClearResult {
+    /// The number of stored cells removed.
+    pub cleared: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

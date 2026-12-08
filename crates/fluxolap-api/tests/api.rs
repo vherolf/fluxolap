@@ -10,7 +10,11 @@ struct Api {
 
 impl Api {
     async fn spawn() -> Self {
-        let app = fluxolap_api::router(fluxolap_engine::AppState::new());
+        Self::spawn_state(fluxolap_engine::AppState::new()).await
+    }
+
+    async fn spawn_state(state: fluxolap_engine::AppState) -> Self {
+        let app = fluxolap_api::router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -279,7 +283,7 @@ async fn openapi_spec_describes_every_route() {
     let api = Api::spawn().await;
     let spec: Value = api.get("/openapi.json").await.json().await.unwrap();
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 23, "the docs routes aren't part of the API spec");
+    assert_eq!(paths.len(), 26, "the docs routes aren't part of the API spec");
     assert!(paths["/api/v1/databases/{db}/cubes/{cube}/cells/export"].as_object().unwrap().contains_key("post"), "the streamed export is described");
     let element_ops = paths["/api/v1/databases/{db}/dimensions/{dim}/elements"].as_object().unwrap();
     for method in ["get", "post", "put", "patch", "delete"] {
@@ -558,4 +562,73 @@ async fn an_export_larger_than_a_chunk_arrives_whole() {
     assert_eq!(total, 120_000);
     let sum: f64 = cells.iter().map(|c| c[2].as_f64().unwrap()).sum();
     assert_eq!(sum, (0..400).flat_map(|a| (0..300).map(move |b| (a * 1000 + b + 1) as f64)).sum::<f64>());
+}
+
+#[tokio::test]
+async fn add_mode_adds_to_base_cells_and_refuses_the_rest() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    let cells = format!("{cube}/cells");
+    assert_eq!(api.put(&cells, json!({"items": [{"path": ["North", "Jan"], "value": 4}]})).await.status(), StatusCode::NO_CONTENT);
+    let add = json!({"mode": "add", "items": [{"path": ["North", "Jan"], "value": 3}, {"path": ["South", "Feb"], "value": 2.5}, {"path": ["North", "Jan"], "value": null}]});
+    assert_eq!(api.put(&cells, add).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.get(&format!("{cube}/cells/North,Jan")).await.json::<Value>().await.unwrap()["value"], 7.0);
+    assert_eq!(api.get(&format!("{cube}/cells/South,Feb")).await.json::<Value>().await.unwrap()["value"], 2.5);
+    // Checked before anything is written: a consolidated path, a string, `splash: false`.
+    let p = problem(api.put(&cells, json!({"mode": "add", "items": [{"path": ["North", "Jan"], "value": 1}, {"path": ["Total", "Jan"], "value": 1}]})).await).await;
+    assert_eq!((p["status"].as_u64(), p["index"].as_u64()), (Some(422), Some(1)));
+    let p = problem(api.put(&cells, json!({"mode": "add", "items": [{"path": ["North", "Jan"], "value": "x"}]})).await).await;
+    assert_eq!(p["status"], 422);
+    let p = problem(api.put(&cells, json!({"mode": "add", "splash": false, "items": []})).await).await;
+    assert_eq!(p["status"], 422);
+    assert_eq!(api.get(&format!("{cube}/cells/North,Jan")).await.json::<Value>().await.unwrap()["value"], 7.0);
+}
+
+#[tokio::test]
+async fn without_splash_a_value_is_stored_at_a_consolidated_coordinate() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    let cells = format!("{cube}/cells");
+    // Splashing refuses a string at a consolidated coordinate; stored as it is, it stays there and the base cells are untouched.
+    assert_eq!(api.put(&cells, json!({"items": [{"path": ["Total", "Jan"], "value": "note"}]})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(api.put(&cells, json!({"splash": false, "items": [{"path": ["Total", "Jan"], "value": "note"}]})).await.status(), StatusCode::NO_CONTENT);
+    let (stored, _) = stream(&api, &cube, json!({})).await;
+    assert_eq!(stored, [json!([0, 0, "note"])]);
+}
+
+#[tokio::test]
+async fn clear_removes_the_stored_cells_of_an_area() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    let items: Vec<Value> = ["North", "South"].iter().flat_map(|r| ["Jan", "Feb"].map(|m| json!({"path": [r, m], "value": 1}))).collect();
+    assert_eq!(api.put(&format!("{cube}/cells"), json!({"items": items})).await.status(), StatusCode::NO_CONTENT);
+    // Total covers North and South; Jan only.
+    let r: Value = api.post(&format!("{cube}/cells/clear"), json!({"area": [["Total"], ["Jan"]]})).await.json().await.unwrap();
+    assert_eq!(r["cleared"], 2);
+    let (mut left, _) = stream(&api, &cube, json!({})).await;
+    left.sort_by_key(|c| c.to_string());
+    assert_eq!(left, [json!([1, 1, 1.0]), json!([2, 1, 1.0])]);
+    // An empty list is the whole dimension; no area, the whole cube.
+    let r: Value = api.post(&format!("{cube}/cells/clear"), json!({"area": [["North"], []]})).await.json().await.unwrap();
+    assert_eq!(r["cleared"], 1);
+    let r: Value = api.post(&format!("{cube}/cells/clear"), json!({})).await.json().await.unwrap();
+    assert_eq!(r["cleared"], 1);
+}
+
+#[tokio::test]
+async fn save_writes_the_changes_to_disk() {
+    let dir = std::env::temp_dir().join(format!("fluxolap-save-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let api = Api::spawn_state(fluxolap_engine::AppState::load_from_dir(&dir).unwrap()).await;
+    let (_, cube) = api.fixture().await;
+    assert_eq!(api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["North", "Jan"], "value": 4}]})).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.post("/databases/0/save", json!({})).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.post("/databases/99/save", json!({})).await.status(), StatusCode::NOT_FOUND);
+    // A second server on the same directory sees the cell: it is on disk, not only in the first one's memory.
+    let reader = Api::spawn_state(fluxolap_engine::AppState::load_from_dir(&dir).unwrap()).await;
+    assert_eq!(reader.get(&format!("{cube}/cells/North,Jan")).await.json::<Value>().await.unwrap()["value"], 4.0);
+    assert_eq!(api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["South", "Jan"], "value": 5}]})).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.post("/save", json!({})).await.status(), StatusCode::NO_CONTENT);
+    let reader = Api::spawn_state(fluxolap_engine::AppState::load_from_dir(&dir).unwrap()).await;
+    assert_eq!(reader.get(&format!("{cube}/cells/South,Jan")).await.json::<Value>().await.unwrap()["value"], 5.0);
+    let _ = std::fs::remove_dir_all(&dir);
 }

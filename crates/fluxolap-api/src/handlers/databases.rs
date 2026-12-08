@@ -8,6 +8,30 @@ use axum::response::IntoResponse;
 use fluxolap_engine::{ops, provision, AppState};
 use fluxolap_error::FluxolapError;
 
+/// Writes every loaded database that changed since its last save to disk,
+/// and the registry. Writes are kept in memory until a save, an unload or
+/// the server's shutdown: a client that loads data calls this when it is
+/// done, so a crash afterwards loses nothing.
+#[utoipa::path(post, path = "/api/v1/save", tag = "server", responses(
+    (status = 204),
+    (status = 500, body = crate::error::Problem, content_type = "application/problem+json", description = "A database or the registry failed to save; the others were saved"),
+))]
+pub async fn save_all(State(state): State<AppState>) -> ApiResult<StatusCode> {
+    tokio::task::spawn_blocking(move || state.save_all().map_err(|e| e.to_string())).await.map_err(internal)?.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Writes one database to disk if it changed since its last save.
+#[utoipa::path(post, path = "/api/v1/databases/{db}/save", tag = "databases", params(("db" = u32, Path, description = "Database id")), responses(
+    (status = 204),
+    (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
+))]
+pub async fn save(State(state): State<AppState>, Path(db): Path<u32>) -> ApiResult<StatusCode> {
+    let id = crate::resolve::database(&state, db)?.id;
+    tokio::task::spawn_blocking(move || state.save_if_dirty(id).map_err(|e| e.to_string())).await.map_err(internal)?.map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Server name and version.
 #[utoipa::path(get, path = "/api/v1", tag = "server", responses((status = 200, body = ServerDto)))]
 pub async fn server() -> axum::Json<ServerDto> {
