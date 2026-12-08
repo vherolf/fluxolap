@@ -7,6 +7,14 @@ fn listen_port() -> u16 {
     std::env::var("FLUXOLAP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7777)
 }
 
+/// The address to listen on: every interface (`0.0.0.0`) unless
+/// `FLUXOLAP_HOST` names one, e.g. `127.0.0.1` so that only programs on
+/// the same machine reach the server. fluxolap has no authentication:
+/// whoever reaches the port can read and change every database.
+fn listen_host() -> String {
+    std::env::var("FLUXOLAP_HOST").ok().filter(|h| !h.trim().is_empty()).map_or_else(|| "0.0.0.0".to_string(), |h| h.trim().to_string())
+}
+
 /// Persistence: if set, the server loads its database registry plus
 /// every registered database from this directory on startup, and saves
 /// every loaded database (plus the registry) back to it on clean shutdown
@@ -152,11 +160,11 @@ async fn main() {
     };
     import_examples(&state);
 
-    let port = listen_port();
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+    let (host, port) = (listen_host(), listen_port());
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
-        .unwrap_or_else(|e| panic!("failed to bind 0.0.0.0:{port}: {e}"));
-    tracing::info!("fluxolap listening on 0.0.0.0:{port} (REST API at /api/v1, docs at /api/v1/docs)");
+        .unwrap_or_else(|e| panic!("failed to bind {host}:{port}: {e}"));
+    tracing::info!("fluxolap listening on {host}:{port} (REST API at /api/v1, docs at /api/v1/docs)");
     let options = fluxolap_api::Options {
         cors: fluxolap_api::Cors::parse(&std::env::var("FLUXOLAP_CORS_ORIGINS").unwrap_or_default()),
         ui_dir: ui_dir(),

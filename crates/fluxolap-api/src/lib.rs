@@ -37,13 +37,13 @@ pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
 #[openapi(
     info(title = "fluxolap", description = "REST API for the fluxolap OLAP engine."),
     paths(
-        databases::server, stats::stats,
+        databases::server, databases::save_all, databases::save, stats::stats,
         databases::list, databases::create, databases::get, databases::update, databases::delete, databases::import, databases::export,
         dimensions::list, dimensions::create, dimensions::get, dimensions::update, dimensions::delete,
         elements::list, elements::create, elements::upsert, elements::update_many, elements::delete_many, elements::clear,
         elements::get, elements::update, elements::delete,
         cubes::list, cubes::create, cubes::get, cubes::update, cubes::delete,
-        cells::export, cells::export_stream, cells::query, cells::write_many, cells::clear, cells::get, cells::put,
+        cells::export, cells::export_stream, cells::clear_area, cells::query, cells::write_many, cells::clear, cells::get, cells::put,
         locks::list, locks::create, locks::get, locks::commit, locks::rollback,
         examples::list, examples::import,
     ),
@@ -115,6 +115,7 @@ pub fn router_with(state: AppState, options: Options) -> Router {
         .route("/api/v1/databases/import", post(databases::import))
         .route(db, get(databases::get).patch(databases::update).delete(databases::delete))
         .route(&format!("{db}/export"), get(databases::export))
+        .route(&format!("{db}/save"), post(databases::save))
         .route(&format!("{db}/dimensions"), get(dimensions::list).post(dimensions::create))
         .route(&format!("{db}/dimensions/:dim"), get(dimensions::get).patch(dimensions::update).delete(dimensions::delete))
         .route(
@@ -128,12 +129,14 @@ pub fn router_with(state: AppState, options: Options) -> Router {
         .route(&format!("{db}/cubes/:cube/cells"), get(cells::export).put(cells::write_many).delete(cells::clear))
         .route(&format!("{db}/cubes/:cube/cells/query"), post(cells::query))
         .route(&format!("{db}/cubes/:cube/cells/export"), post(cells::export_stream))
+        .route(&format!("{db}/cubes/:cube/cells/clear"), post(cells::clear_area))
         .route(&format!("{db}/cubes/:cube/cells/:path"), get(cells::get).put(cells::put))
         .route(&format!("{db}/cubes/:cube/locks"), get(locks::list).post(locks::create))
         .route(&format!("{db}/cubes/:cube/locks/:lock"), get(locks::get))
         .route(&format!("{db}/cubes/:cube/locks/:lock/commit"), post(locks::commit))
         .route(&format!("{db}/cubes/:cube/locks/:lock/rollback"), post(locks::rollback))
         .route("/api/v1/stats", get(stats::stats))
+        .route("/api/v1/save", post(databases::save_all))
         .route("/api/v1/examples", get(examples::list))
         .route("/api/v1/examples/:file/import", post(examples::import));
 

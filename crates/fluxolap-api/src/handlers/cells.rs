@@ -4,13 +4,15 @@
 //! splashes the value down to them.
 //!
 //! - `PUT /cells` writes many cells, in order, with consecutive base-cell
-//!   writes stored in one storage call.
+//!   writes stored in one storage call; `mode` `add` adds to the stored
+//!   values, `splash: false` stores values as they are (attribute cubes).
+//! - `POST /cells/clear` clears the cells of an area (`DELETE /cells`: all).
 //! - `POST /cells/query` reads many cells (explicit paths or an area).
 //! - `GET /cells` pages through the stored base cells.
 //! - `POST /cells/export` streams the stored cells of an area, one per line.
 //! - `GET`/`PUT /cells/{path}` read/write one cell, path as `3,17,5`.
 
-use crate::dto::{CellDto, CellExportQuery, CellKind, CellList, CellPage, CellQuery, CellStreamQuery, CellValueWrite, CellWriteBatch, Value};
+use crate::dto::{CellClear, CellDto, CellExportQuery, CellKind, CellList, CellPage, CellQuery, CellStreamQuery, CellValueWrite, CellWriteBatch, ClearResult, Value, WriteMode};
 use crate::error::{ApiError, ApiResult, Json, Path, Query};
 use crate::resolve::{self, cube_id, database, wire_path};
 use axum::body::{Body, Bytes};
@@ -241,6 +243,11 @@ pub async fn query(State(state): State<AppState>, Path((db, cube)): Path<(u32, u
 /// all. Every path is checked before anything is written; a splash
 /// refused for its size (422, with `index`) leaves the items before it
 /// written.
+///
+/// `mode: "add"` adds each number to the stored value instead (`null`
+/// adds nothing); every path must be a base cell and every value a number,
+/// checked before anything is written. `splash: false` stores every value
+/// as it is at its path, consolidated or not -- an attribute cube's values.
 #[utoipa::path(put, path = "/api/v1/databases/{db}/cubes/{cube}/cells", tag = "cells",
     params(("db" = u32, Path, description = "Database id"), ("cube" = u32, Path, description = "Cube id")), request_body = CellWriteBatch,
     responses(
@@ -250,15 +257,47 @@ pub async fn query(State(state): State<AppState>, Path((db, cube)): Path<(u32, u
     ))]
 pub async fn write_many(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>, Json(batch): Json<CellWriteBatch>) -> ApiResult<StatusCode> {
     open_cube!(state, db, cube => loaded, dimensions, cube_id, cube);
+    if batch.mode == WriteMode::Add && !batch.splash {
+        return Err(ApiError::unprocessable("`splash: false` goes with `mode` `set` only"));
+    }
     let entries = batch
         .items
         .into_iter()
         .enumerate()
-        .map(|(i, w)| Ok((resolve::path(&dimensions, cube, &w.path).map_err(|e| e.at(i))?, Value::to_cell(w.value))))
+        .map(|(i, w)| Ok((resolve::path(&dimensions, cube, &w.path).map_err(|e| e.at(i))?, w.value)))
         .collect::<ApiResult<Vec<_>>>()?;
-    let result = ops::write_cells(&dimensions, &loaded.storage, cube_id, cube, entries);
-    loaded.mark_dirty();
-    result.map_err(|(i, e)| ApiError::from(e).at(i))?;
+    match batch.mode {
+        WriteMode::Add => {
+            let mut deltas = Vec::with_capacity(entries.len());
+            for (i, (path, value)) in entries.into_iter().enumerate() {
+                if !ops::is_leaf_path(&dimensions, cube, &path) {
+                    return Err(ApiError::unprocessable("`mode` `add` writes base cells only, not consolidated coordinates").at(i));
+                }
+                let delta = match value {
+                    None => 0.0,
+                    Some(Value::Number(n)) => n,
+                    Some(Value::Text(_)) => return Err(ApiError::unprocessable("`mode` `add` takes numbers only").at(i)),
+                };
+                deltas.push((path, delta));
+            }
+            loaded.mark_dirty();
+            for (path, delta) in deltas {
+                if delta != 0.0 {
+                    loaded.storage.add_and_record(cube_id, path, delta);
+                }
+            }
+        }
+        WriteMode::Set if !batch.splash => {
+            loaded.storage.record_and_set_many(cube_id, entries.into_iter().map(|(path, value)| (path, Value::to_cell(value))));
+            loaded.mark_dirty();
+        }
+        WriteMode::Set => {
+            let entries = entries.into_iter().map(|(path, value)| (path, Value::to_cell(value))).collect();
+            let result = ops::write_cells(&dimensions, &loaded.storage, cube_id, cube, entries);
+            loaded.mark_dirty();
+            result.map_err(|(i, e)| ApiError::from(e).at(i))?;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -271,6 +310,28 @@ pub async fn clear(State(state): State<AppState>, Path((db, cube)): Path<(u32, u
     loaded.storage.clear_cube(cube_id);
     loaded.mark_dirty();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clears the stored cells of an area: one element list per dimension, a
+/// consolidated element standing for its base elements and an empty list
+/// for the whole dimension; without `area` the whole cube. Only stored
+/// cells are visited, however large the area.
+#[utoipa::path(post, path = "/api/v1/databases/{db}/cubes/{cube}/cells/clear", tag = "cells",
+    params(("db" = u32, Path, description = "Database id"), ("cube" = u32, Path, description = "Cube id")), request_body = CellClear,
+    responses(
+        (status = 200, body = ClearResult),
+        (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
+        (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
+    ))]
+pub async fn clear_area(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>, Json(q): Json<CellClear>) -> ApiResult<axum::Json<ClearResult>> {
+    open_cube!(state, db, cube => loaded, dimensions, cube_id, cube);
+    let area: Vec<Option<Vec<ElementId>>> = match &q.area {
+        None => vec![None; cube.dimensions.len()],
+        Some(groups) => resolve::area(&dimensions, cube, groups)?.into_iter().map(|elements| (!elements.is_empty()).then_some(elements)).collect(),
+    };
+    let cleared = ops::clear_area(&dimensions, &loaded.storage, cube_id, cube, &area);
+    loaded.mark_dirty();
+    Ok(axum::Json(ClearResult { cleared }))
 }
 
 /// Reads one cell. `path` is comma-separated element ids (or names; a
