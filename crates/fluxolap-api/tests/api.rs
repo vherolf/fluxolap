@@ -279,7 +279,8 @@ async fn openapi_spec_describes_every_route() {
     let api = Api::spawn().await;
     let spec: Value = api.get("/openapi.json").await.json().await.unwrap();
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 22, "the docs routes aren't part of the API spec");
+    assert_eq!(paths.len(), 23, "the docs routes aren't part of the API spec");
+    assert!(paths["/api/v1/databases/{db}/cubes/{cube}/cells/export"].as_object().unwrap().contains_key("post"), "the streamed export is described");
     let element_ops = paths["/api/v1/databases/{db}/dimensions/{dim}/elements"].as_object().unwrap();
     for method in ["get", "post", "put", "patch", "delete"] {
         assert!(element_ops.contains_key(method), "missing {method}");
@@ -498,4 +499,63 @@ async fn skip_empty_leaves_out_cells_without_a_value() {
     let paths: Vec<&Value> = sparse["items"].as_array().unwrap().iter().map(|c| &c["path"]).collect();
     assert_eq!(paths, [&json!([0, 0]), &json!([0, 2]), &json!([1, 0]), &json!([1, 2])]);
     assert_eq!(sparse["total"], 4);
+}
+
+/// The lines of a streamed export: the cells, and the number on its closing `{"total": n}` line, which must be its last.
+async fn stream(api: &Api, cube: &str, body: Value) -> (Vec<Value>, u64) {
+    let r = api.post(&format!("{cube}/cells/export"), body).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/x-ndjson");
+    let text = r.text().await.unwrap();
+    let mut lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let last = lines.pop().expect("a total line");
+    let total = last["total"].as_u64().expect("the last line is the total");
+    assert_eq!(total as usize, lines.len());
+    (lines, total)
+}
+
+#[tokio::test]
+async fn an_export_streams_the_stored_cells_of_an_area() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    let r = api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["North", "Jan"], "value": 4}, {"path": ["South", "Feb"], "value": 6.5}]})).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    // Element ids: Total 0, North 1, South 2; Jan 0, Feb 1, Q1 2. One line per cell: the ids, then the value.
+    let (mut all, _) = stream(&api, &cube, json!({})).await;
+    all.sort_by_key(|c| c.to_string());
+    assert_eq!(all, [json!([1, 0, 4.0]), json!([2, 1, 6.5])]);
+    // A consolidated element stands for its base elements; nothing aggregates.
+    let (cells, _) = stream(&api, &cube, json!({"area": [["Total"], ["Jan"]]})).await;
+    assert_eq!(cells, [json!([1, 0, 4.0])]);
+    // An empty list: every base element of the dimension.
+    let (cells, _) = stream(&api, &cube, json!({"area": [[], ["Feb"]]})).await;
+    assert_eq!(cells, [json!([2, 1, 6.5])]);
+    let (_, total) = stream(&api, &cube, json!({"type": "string"})).await;
+    assert_eq!(total, 0);
+    // Errors come before the stream, as problem details.
+    let p = problem(api.post(&format!("{cube}/cells/export"), json!({"area": [["Total"]]})).await).await;
+    assert_eq!(p["status"], 422);
+    assert_eq!(api.post("/databases/0/cubes/99/cells/export", json!({})).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_export_larger_than_a_chunk_arrives_whole() {
+    let api = Api::spawn().await;
+    assert_eq!(api.post("/databases", json!({"name": "Big"})).await.status(), StatusCode::CREATED);
+    let mut dims = Vec::new();
+    for (name, n) in [("A", 400), ("B", 300)] {
+        let id = api.post("/databases/0/dimensions", json!({"name": name})).await.json::<Value>().await.unwrap()["id"].clone();
+        let items: Vec<Value> = (0..n).map(|i| json!({"name": format!("{name}{i}")})).collect();
+        assert_eq!(api.post(&format!("/databases/0/dimensions/{id}/elements"), json!({"items": items})).await.status(), StatusCode::CREATED);
+        dims.push(name);
+    }
+    let cube = api.post("/databases/0/cubes", json!({"name": "C", "dimensions": dims})).await.json::<Value>().await.unwrap()["id"].clone();
+    let cube = format!("/databases/0/cubes/{cube}");
+    // 120,000 cells, a few MB of lines: several chunks.
+    let items: Vec<Value> = (0..400).flat_map(|a| (0..300).map(move |b| json!({"path": [format!("A{a}"), format!("B{b}")], "value": a * 1000 + b + 1}))).collect();
+    assert_eq!(api.put(&format!("{cube}/cells"), json!({"items": items})).await.status(), StatusCode::NO_CONTENT);
+    let (cells, total) = stream(&api, &cube, json!({})).await;
+    assert_eq!(total, 120_000);
+    let sum: f64 = cells.iter().map(|c| c[2].as_f64().unwrap()).sum();
+    assert_eq!(sum, (0..400).flat_map(|a| (0..300).map(move |b| (a * 1000 + b + 1) as f64)).sum::<f64>());
 }
