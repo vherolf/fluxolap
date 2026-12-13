@@ -380,7 +380,10 @@ impl CubePartition {
     /// still correct once any cell has been pushed, via `ColumnarRows`'s
     /// lazy first-row sizing.
     fn n_dims(&self) -> usize {
-        self.hot.n_dims()
+        match self.hot.n_dims() {
+            0 => self.cold.as_ref().map_or(0, |c| c.n_dims()),
+            n => n,
+        }
     }
 
     /// See the field. Public for persistence, which stores the time beside the
@@ -568,8 +571,12 @@ impl CubePartition {
             self.count_dirty = false;
             return;
         }
-        let n_dims = self.n_dims();
         let (mut entries, tombstoned) = self.hot.live_entries_and_tombstoned();
+        // Every path carries the count too: the last word, should no table be sized.
+        let n_dims = match self.n_dims() {
+            0 => entries.first().map(|(p, _)| p.len()).or_else(|| tombstoned.iter().next().map(|p| p.len())).unwrap_or(0),
+            n => n,
+        };
         entries.sort_by(|(a, _), (b, _)| cold::path_ffi_cmp(a, b));
         let merged = cold::merge(self.cold.as_deref(), &entries, &tombstoned, n_dims);
         // Compaction resolves every shadow and tombstone, so the count is now exact for free.
@@ -2657,6 +2664,38 @@ mod tests {
         let mut got = storage.iter_cube(cube);
         got.sort_by_key(|(path, _)| path.clone());
         assert_eq!(got.len(), 6);
+    }
+
+    #[test]
+    fn compacting_a_lazily_created_cube_of_strings_only_keeps_it_readable() {
+        // No cube_created: the partition comes from the first write, and only the string table
+        // gets columns. More than one restart interval of rows, as an attribute cube of a long
+        // dimension has.
+        let storage = Storage::new();
+        let [cube] = fake_ids::<CubeId, 1>();
+        let attributes: [ElementId; 2] = fake_ids();
+        let elements: [ElementId; 150] = fake_ids();
+        let mut expected = Vec::new();
+        for &a in &attributes {
+            for (i, &e) in elements.iter().enumerate() {
+                let value = CellValue::String(format!("value {i}"));
+                storage.set(cube, vec![a, e], value.clone());
+                expected.push((vec![a, e], value));
+            }
+        }
+        storage.shrink_cube(cube);
+        assert_eq!(storage.capacity(cube).unwrap().cold_len, 300);
+        let mut read: Vec<(Vec<ElementId>, CellValue)> = storage.iter_cube(cube).into_iter().map(|(p, v)| (p.to_vec(), v)).collect();
+        read.sort_by(|a, b| cold::path_ffi_cmp(&a.0, &b.0));
+        expected.sort_by(|a, b| cold::path_ffi_cmp(&a.0, &b.0));
+        assert_eq!(read, expected);
+        assert_eq!(storage.get(cube, &[attributes[1], elements[149]]), Some(CellValue::String("value 149".into())));
+
+        // and a second compaction on top of that cold run, with a change in hot
+        storage.set(cube, vec![attributes[0], elements[0]], CellValue::String("changed".into()));
+        storage.shrink_cube(cube);
+        assert_eq!(storage.iter_cube(cube).len(), 300);
+        assert_eq!(storage.get(cube, &[attributes[0], elements[0]]), Some(CellValue::String("changed".into())));
     }
 
     #[test]

@@ -116,3 +116,36 @@ fn rename_dimension_renames_its_attribute_backing_and_system_element() {
     assert!(system_dimension_has_element(&loaded, id, "Items"));
     assert!(!system_dimension_has_element(&loaded, id, "Products"));
 }
+
+/// A provisioned attribute cube is registered with the storage at once, sized to its two
+/// dimensions: left to its first write, a cube of string attributes only was compacted into a cold
+/// run without dimensions, and every read of it panicked ("invalid value tag") from then on.
+#[test]
+fn a_provisioned_attribute_cube_of_strings_survives_a_compaction() {
+    let state = AppState::new();
+    let (id, loaded) = new_database(&state);
+    let dim = create_dimension(&loaded, id, "Region", DIM_TYPE_NORMAL).expect("create dimension");
+    let (attr_dim, cube) = {
+        let dimensions = loaded.dimensions.read().unwrap();
+        let cubes = loaded.cubes.read().unwrap();
+        let attr_dim = dimensions.find_by_name(id, "#_Region_").expect("attribute dimension");
+        let cube = cubes.find_by_name(id, "#_Region_").expect("attribute cube");
+        assert_eq!(cubes.get(cube).unwrap().cube_type, CUBE_TYPE_ATTRIBUTE);
+        (attr_dim, cube)
+    };
+    assert!(loaded.storage.capacity(cube).is_some(), "the attribute cube has a partition before any write");
+
+    let (attribute, elements) = {
+        let mut dimensions = loaded.dimensions.write().unwrap();
+        let attribute = dimensions.get_mut(attr_dim).unwrap().create_element("Name", 2).unwrap();
+        let d = dimensions.get_mut(dim).unwrap();
+        let elements: Vec<_> = (0..200).map(|i| d.create_element(&format!("R{i}"), 1).unwrap()).collect();
+        (attribute, elements)
+    };
+    for (i, &e) in elements.iter().enumerate() {
+        loaded.storage.set(cube, vec![attribute, e], fluxolap_storage::CellValue::String(format!("Region {i}")));
+    }
+    loaded.storage.shrink_cube(cube);
+    assert_eq!(loaded.storage.iter_cube(cube).len(), 200);
+    assert_eq!(loaded.storage.get(cube, &[attribute, elements[199]]), Some(fluxolap_storage::CellValue::String("Region 199".into())));
+}
