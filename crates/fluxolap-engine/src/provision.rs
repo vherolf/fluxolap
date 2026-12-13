@@ -40,11 +40,10 @@ pub fn provision_attribute_backing(
     database_id: DatabaseId,
     dim_id: DimensionId,
     dim_name: &str,
-) -> Result<(), FluxolapError> {
+) -> Result<CubeId, FluxolapError> {
     let attr_name = format!("#_{dim_name}_");
     let attr_dim_id = dimensions.create(database_id, &attr_name, DIM_TYPE_ATTRIBUTE).map_err(map_dimension_error)?;
-    cubes.create(database_id, &attr_name, vec![attr_dim_id, dim_id], CUBE_TYPE_ATTRIBUTE).map_err(map_cube_error)?;
-    Ok(())
+    cubes.create(database_id, &attr_name, vec![attr_dim_id, dim_id], CUBE_TYPE_ATTRIBUTE).map_err(map_cube_error)
 }
 
 /// Adds `dimension_name` as a numeric base element into the
@@ -77,7 +76,12 @@ pub fn provision_system_dimension(loaded: &LoadedDatabase, database_id: Database
     let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
     let system_dim_id = dimensions.create(database_id, SYSTEM_DIMENSION_NAME, DIM_TYPE_SYSTEM).map_err(map_dimension_error)?;
-    provision_attribute_backing(&mut dimensions, &mut cubes, database_id, system_dim_id, SYSTEM_DIMENSION_NAME)
+    let cube_id = provision_attribute_backing(&mut dimensions, &mut cubes, database_id, system_dim_id, SYSTEM_DIMENSION_NAME)?;
+    // Registered with the storage like every other cube (sized to its two dimensions): left to the
+    // first write, a cube holding only strings got a partition whose numeric table knew no
+    // dimension count, and compacting it made the cube unreadable.
+    loaded.storage.cube_created(cube_id, 2);
+    Ok(())
 }
 
 /// Creates and registers a new database, loads it, provisions its system
@@ -108,7 +112,8 @@ pub fn create_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, name: 
     if dim_type == DIM_TYPE_NORMAL || dim_type == DIM_TYPE_USER_INFO {
         if dim_type == DIM_TYPE_NORMAL {
             let mut cubes = loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
-            provision_attribute_backing(&mut dimensions, &mut cubes, database_id, id, name)?;
+            let cube_id = provision_attribute_backing(&mut dimensions, &mut cubes, database_id, id, name)?;
+            loaded.storage.cube_created(cube_id, 2); // see provision_system_dimension
         }
         register_in_system_dimension(&mut dimensions, database_id, name);
     }

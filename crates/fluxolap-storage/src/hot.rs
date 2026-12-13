@@ -45,8 +45,13 @@ impl HotTier {
         Self { numeric: ColumnarRows::with_dims(n_dims), string: ColumnarRows::with_dims(n_dims), tombstones: ColumnarRows::with_dims(n_dims), index: HashMap::new() }
     }
 
+    /// The cube's dimension count, from whichever table knows it. A table's columns exist once it
+    /// was sized up front (`with_dims`) or got its first row; a partition created lazily
+    /// (`Storage::partition_or_create`) that only ever held strings has none in `numeric`, and
+    /// reading only that table made `compact` encode a cold run with zero dimensions, which no
+    /// read could decode afterwards ("invalid value tag").
     pub(crate) fn n_dims(&self) -> usize {
-        self.numeric.dim_columns.len()
+        self.numeric.dim_columns.len().max(self.string.dim_columns.len()).max(self.tombstones.dim_columns.len())
     }
 
     /// Every row across all three tables -- the size that actually drives

@@ -404,6 +404,10 @@ mod bulk_bytes {
 }
 
 impl ColdRun {
+    pub(crate) fn n_dims(&self) -> usize {
+        self.n_dims
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.len
     }
