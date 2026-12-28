@@ -138,3 +138,26 @@ fn two_first_loads_share_one_copy() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A save that was still writing used to put the file of a database deleted meanwhile back, and a rebuilt registry the
+/// database with it.
+#[test]
+fn a_database_deleted_during_its_save_leaves_no_file() {
+    let dir = temp_dir("race_delete");
+    let state = Arc::new(AppState::load_from_dir(&dir).unwrap());
+    let db = build(&state, "Gone", 600);
+    let wire_id = state.databases.read().unwrap().get(db.id).unwrap().wire_id;
+    let saving = {
+        let (state, id) = (state.clone(), db.id);
+        std::thread::spawn(move || state.save_if_dirty(id).map_err(|e| e.to_string()))
+    };
+    while !saving_file_exists(&dir) && !saving.is_finished() {
+        std::hint::spin_loop();
+    }
+    state.databases.write().unwrap().destroy(db.id).unwrap();
+    state.forget(db.id, wire_id);
+    saving.join().unwrap().unwrap();
+    let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "registry.bin.zst").collect();
+    assert!(files.is_empty(), "{files:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

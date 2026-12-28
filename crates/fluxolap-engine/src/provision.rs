@@ -6,10 +6,11 @@
 
 use crate::ops::{map_cube_error, map_database_error, map_dimension_error, map_element_error};
 use crate::state::{AppState, LoadedDatabase};
-use fluxolap_domain::cube::{CubeTable, CUBE_TYPE_ATTRIBUTE};
-use fluxolap_domain::dimension::{DimensionTable, ElementType, DIM_TYPE_ATTRIBUTE, DIM_TYPE_NORMAL, DIM_TYPE_SYSTEM, DIM_TYPE_USER_INFO};
-use fluxolap_domain::{CubeId, DatabaseId, DimensionId};
+use fluxolap_domain::cube::{Cube, CubeTable, CUBE_TYPE_ATTRIBUTE};
+use fluxolap_domain::dimension::{Dimension, DimensionTable, ElementType, DIM_TYPE_ATTRIBUTE, DIM_TYPE_NORMAL, DIM_TYPE_SYSTEM, DIM_TYPE_USER_INFO};
+use fluxolap_domain::{CubeId, DatabaseId, DimensionId, DomainError, ElementId};
 use fluxolap_error::{ErrorCode, FluxolapError};
+use std::collections::HashSet;
 
 /// Name of the database-wide system dimension the engine (and,
 /// client-side, the embedded connector's `FluxolapDatabase`)
@@ -44,6 +45,48 @@ pub fn provision_attribute_backing(
     let attr_name = format!("#_{dim_name}_");
     let attr_dim_id = dimensions.create(database_id, &attr_name, DIM_TYPE_ATTRIBUTE).map_err(map_dimension_error)?;
     cubes.create(database_id, &attr_name, vec![attr_dim_id, dim_id], CUBE_TYPE_ATTRIBUTE).map_err(map_cube_error)
+}
+
+/// Refuses `dim_name` if the names of a normal dimension's attribute dimension or cube are taken: checked before
+/// anything is created or renamed, which would otherwise stop halfway. `except` may have them (a rename's own).
+fn check_attribute_names(dimensions: &DimensionTable, cubes: &CubeTable, database_id: DatabaseId, dim_name: &str, except: (Option<DimensionId>, Option<CubeId>)) -> Result<(), FluxolapError> {
+    let attr_name = format!("#_{dim_name}_");
+    if dimensions.find_by_name(database_id, &attr_name).is_some_and(|id| Some(id) != except.0) {
+        return Err(map_dimension_error(DomainError::DuplicateName(attr_name)));
+    }
+    if cubes.find_by_name(database_id, &attr_name).is_some_and(|id| Some(id) != except.1) {
+        return Err(map_cube_error(DomainError::DuplicateName(attr_name)));
+    }
+    Ok(())
+}
+
+/// Removes the cells of `elements` of dimension `dim_id`, matched exactly, from the cubes that use it: for
+/// elements that are deleted (attribute cubes included: they hold values at consolidated elements too).
+/// Call it with the dimension table's write guard held, so that no write to such an element can follow.
+pub fn forget_elements(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id: DimensionId, elements: &HashSet<ElementId>) {
+    forget_elements_in(loaded, database_id, dim_id, elements, |_| true);
+}
+
+/// Removes the cells of base elements that were given children, `before` being the elements that had some
+/// already: a consolidated element's value is the sum of its children, its own cell would only be hidden until it
+/// is a base element again. Attribute cubes keep theirs, an attribute belongs to the element itself.
+/// Call it like `forget_elements`, after the change. Costs one scan of each cube that uses the
+/// dimension, and nothing if no element became consolidated.
+pub fn forget_newly_consolidated(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id: DimensionId, dim: &Dimension, before: &HashSet<ElementId>) {
+    let new: HashSet<ElementId> = dim.consolidated().difference(before).copied().collect();
+    forget_elements_in(loaded, database_id, dim_id, &new, |cube| cube.cube_type != CUBE_TYPE_ATTRIBUTE);
+}
+
+fn forget_elements_in(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id: DimensionId, elements: &HashSet<ElementId>, which: impl Fn(&Cube) -> bool) {
+    if elements.is_empty() {
+        return;
+    }
+    let cubes = loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+    for (cube_id, cube) in cubes.list_in_database(database_id).filter(|(_, cube)| which(cube)) {
+        for d in (0..cube.dimensions.len()).filter(|&d| cube.dimensions[d] == dim_id) {
+            loaded.storage.forget_elements(cube_id, d, elements);
+        }
+    }
 }
 
 /// Adds `dimension_name` as a numeric base element into the
@@ -108,6 +151,10 @@ pub fn create_database(state: &AppState, name: &str, db_type: u32) -> Result<Dat
 /// attribute-on-attribute regress.
 pub fn create_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, name: &str, dim_type: u32) -> Result<DimensionId, FluxolapError> {
     let mut dimensions = loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+    if dim_type == DIM_TYPE_NORMAL && dimensions.find_by_name(database_id, name).is_none() {
+        let cubes = loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+        check_attribute_names(&dimensions, &cubes, database_id, name, (None, None))?;
+    }
     let id = dimensions.create(database_id, name, dim_type).map_err(map_dimension_error)?;
     if dim_type == DIM_TYPE_NORMAL || dim_type == DIM_TYPE_USER_INFO {
         if dim_type == DIM_TYPE_NORMAL {
@@ -244,6 +291,9 @@ pub fn rename_dimension(loaded: &LoadedDatabase, database_id: DatabaseId, dim_id
     }
     let (attr_dim, attr_cube) = attribute_backing(&dimensions, &cubes, database_id, dim_id, &old_name);
 
+    if (attr_dim.is_some() || attr_cube.is_some()) && dimensions.find_by_name(database_id, new_name).is_none() {
+        check_attribute_names(&dimensions, &cubes, database_id, new_name, (attr_dim, attr_cube))?;
+    }
     dimensions.rename(dim_id, new_name).map_err(map_dimension_error)?;
     let new_attr_name = format!("#_{new_name}_");
     if let Some(id) = attr_dim {

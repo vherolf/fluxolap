@@ -113,6 +113,21 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// Runs `work` on a thread of its own instead of one that answers requests. For whatever touches a database: even a
+/// small read may wait for a lock that a large one holds, and with every answering thread waiting the server
+/// wouldn't answer anything. A panic becomes an error 500.
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> ApiResult<T> + Send + 'static) -> ApiResult<T> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(_) => Err(FluxolapError::internal("the request failed unexpectedly, see the server's log").into()),
+    }
+}
+
+/// `blocking`, and the answer is written as JSON there too: it can be large.
+pub async fn respond<T: IntoResponse>(work: impl FnOnce() -> ApiResult<T> + Send + 'static) -> ApiResult<Response> {
+    blocking(move || work().map(IntoResponse::into_response)).await
+}
+
 /// `axum::Json`, with rejections reported as problem details.
 #[derive(FromRequest)]
 #[from_request(via(axum::Json), rejection(ApiError))]

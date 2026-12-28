@@ -30,6 +30,11 @@ static SAVING_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub const DATABASE_IN_USE: &str = "database is in use (writes still arriving), not unloaded";
 const UNLOAD_ATTEMPTS: usize = 3;
 
+/// From this many cells in a cube's write-optimized tier a save compacts the cube first
+/// (`Storage::compact_hot`): reads of a compacted cube are faster, and the cubes below the
+/// storage's own trigger would otherwise never be compacted unless a client asks for it.
+const SAVE_COMPACTS_FROM: usize = 50_000;
+
 /// Dimensions, cubes and cells of one moment: the dimension and cube read
 /// locks are held until the cells are copied too, so no element or cube can
 /// appear in between. Without that, a file could hold cells of an element it
@@ -562,12 +567,14 @@ impl AppState {
         if !loaded.dirty.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let identity = self.identity(database_id)?;
-        let Some(path) = self.path_for_write(identity.wire_id, &identity.name) else { return Ok(()) };
         let _saving = loaded.save_lock.lock().unwrap_or_else(fluxolap_storage::unpoison);
+        // Under the save lock, which `forget` takes too: a database deleted meanwhile isn't written again.
+        let Some(identity) = self.identity(database_id) else { return Ok(()) };
+        let Some(path) = self.path_for_write(identity.wire_id, &identity.name) else { return Ok(()) };
         if !loaded.dirty.swap(false, Ordering::AcqRel) {
             return Ok(()); // another save took it meanwhile
         }
+        loaded.storage.compact_hot(SAVE_COMPACTS_FROM);
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let (snapshot, storage_data) = consistent_snapshot(&loaded);
             write_atomically(&path, |file| save_database_file(&(identity.clone(), snapshot, storage_data), file).map(drop))?;
@@ -580,10 +587,11 @@ impl AppState {
         result
     }
 
-    fn identity(&self, database_id: DatabaseId) -> Result<DatabaseIdentity, Box<dyn std::error::Error>> {
+    /// `None` if the registry doesn't have the database (any more).
+    fn identity(&self, database_id: DatabaseId) -> Option<DatabaseIdentity> {
         let databases = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
-        let db = databases.get(database_id).ok_or("database not found in registry")?;
-        Ok(DatabaseIdentity { wire_id: db.wire_id, name: db.name.clone(), db_type: db.db_type })
+        let db = databases.get(database_id)?;
+        Some(DatabaseIdentity { wire_id: db.wire_id, name: db.name.clone(), db_type: db.db_type })
     }
 
     /// Unloads `database_id` (saving first if dirty), freeing its
@@ -647,6 +655,25 @@ impl AppState {
         self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).contains_key(&database_id)
     }
 
+    /// Renames a database and saves the registry. Its own file carries the name too, for a registry
+    /// rebuilt from the files, so the database is marked changed and the next save writes it (loaded for
+    /// that if it isn't; one that can't be loaded is renamed in the registry only).
+    pub fn rename_database(&self, database_id: DatabaseId, new_name: &str) -> Result<(), FluxolapError> {
+        let changed = {
+            let mut databases = self.databases.write().unwrap_or_else(fluxolap_storage::unpoison);
+            let changed = databases.get(database_id).is_some_and(|db| db.name != new_name);
+            databases.rename(database_id, new_name).map_err(crate::ops::map_database_error)?;
+            changed
+        };
+        if changed {
+            let databases = self.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
+            if let Ok(loaded) = self.resolve_loaded(&databases, database_id) {
+                loaded.mark_dirty();
+            }
+        }
+        self.save_registry().map_err(|e| FluxolapError::internal(e.to_string()))
+    }
+
     /// Removes `database_id`'s load state and on-disk file entirely -- no
     /// save (the whole point is deletion). Does **not** touch the
     /// registry itself; callers remove the `DatabaseTable` entry
@@ -654,9 +681,12 @@ impl AppState {
     /// correctly (destroying a database must not leave its
     /// dimensions/cubes/cells orphaned). Removes `wire_id` from
     /// `file_index` too, so it doesn't linger claiming a file that no
-    /// longer has a registry entry behind it.
+    /// longer has a registry entry behind it. Call it after the registry
+    /// entry is gone, without holding the registry's lock: it waits for a
+    /// running save of the database, which would leave its file behind.
     pub fn forget(&self, database_id: DatabaseId, wire_id: u32) {
-        self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison).remove(&database_id);
+        let loaded = self.loaded.write().unwrap_or_else(fluxolap_storage::unpoison).remove(&database_id);
+        let _saving = loaded.as_ref().map(|l| l.save_lock.lock().unwrap_or_else(fluxolap_storage::unpoison));
         if let Some(path) = self.file_index.write().unwrap_or_else(fluxolap_storage::unpoison).remove(&wire_id) {
             let _ = std::fs::remove_file(path);
         }
@@ -723,7 +753,7 @@ impl AppState {
     /// per-database file holds.
     fn database_file(&self, database_id: DatabaseId) -> Result<DatabaseFile, Box<dyn std::error::Error>> {
         let loaded = self.loaded.read().unwrap_or_else(fluxolap_storage::unpoison).get(&database_id).cloned().ok_or("database is not loaded")?;
-        let identity = self.identity(database_id)?;
+        let identity = self.identity(database_id).ok_or("database not found in registry")?;
         let (snapshot, storage_data) = consistent_snapshot(&loaded);
         Ok((identity, snapshot, storage_data))
     }
@@ -775,6 +805,12 @@ impl AppState {
     /// files on every start idempotent. Never writes to `path`; with a
     /// `data_dir`, the imported database is saved there like any other.
     pub fn import_database_file(&self, path: &Path) -> Result<Option<DatabaseId>, Box<dyn std::error::Error>> {
+        // The name alone first: on every start but the first, that is all there is to do.
+        if let Some(name) = read_database_name(path) {
+            if self.databases.read().unwrap_or_else(fluxolap_storage::unpoison).find_by_name(&name).is_some() {
+                return Ok(None);
+            }
+        }
         let file = load_database_file(std::fs::File::open(path)?)?;
         match self.import_parts(file) {
             Ok(id) => Ok(Some(id)),
@@ -840,14 +876,14 @@ type DatabaseFile = (DatabaseIdentity, DatabaseSnapshot, HashMap<CubeId, CubePar
 /// trailing value. A further section goes behind the last one, never between.
 fn save_database_file<W: std::io::Write>(file: &DatabaseFile, writer: W) -> Result<W, Box<dyn std::error::Error>> {
     let modified: HashMap<CubeId, u64> = file.2.iter().filter(|(_, partition)| partition.modified() != 0).map(|(&id, partition)| (id, partition.modified())).collect();
-    let mut bytes = bincode::serialize(file)?;
-    bincode::serialize_into(&mut bytes, &modified)?;
+    // Straight into the compressor: serialized into memory first, a database needed its uncompressed size once more.
+    let mut out = std::io::BufWriter::with_capacity(256 * 1024, zstd::Encoder::new(writer, 0)?);
+    bincode::serialize_into(&mut out, file)?;
+    bincode::serialize_into(&mut out, &modified)?;
     let dimensions_modified: HashMap<DimensionId, u64> = file.1.dimensions.iter().filter(|(_, dim)| dim.modified() != 0).map(|(id, dim)| (id, dim.modified())).collect();
-    bincode::serialize_into(&mut bytes, &dimensions_modified)?;
-    bincode::serialize_into(&mut bytes, &FILE_FLAGS)?;
-    let mut encoder = zstd::Encoder::new(writer, 0)?;
-    encoder.write_all(&bytes)?;
-    Ok(encoder.finish()?)
+    bincode::serialize_into(&mut out, &dimensions_modified)?;
+    bincode::serialize_into(&mut out, &FILE_FLAGS)?;
+    Ok(out.into_inner().map_err(|e| e.into_error())?.finish()?)
 }
 
 /// Reads a per-database file written by `save_database_file` and puts the

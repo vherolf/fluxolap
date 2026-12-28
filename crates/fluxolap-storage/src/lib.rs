@@ -249,6 +249,21 @@ impl<T> ColumnarRows<T> {
         (value, swapped)
     }
 
+    /// Keeps the rows whose path `keep` accepts, in their order.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[ElementId]) -> bool) {
+        let kept: Vec<bool> = (0..self.len()).map(|i| keep(&self.path_at(i))).collect();
+        if kept.iter().all(|&k| k) {
+            return;
+        }
+        for col in &mut self.dim_columns {
+            let mut row = kept.iter();
+            col.retain(|_| *row.next().expect("a column is as long as the values"));
+        }
+        let mut row = kept.iter();
+        self.values.retain(|_| *row.next().expect("one flag per value"));
+        self.shrink_to_fit();
+    }
+
     pub(crate) fn clear(&mut self) {
         for col in &mut self.dim_columns {
             col.clear();
@@ -305,6 +320,15 @@ pub(crate) fn hash_path(path: &[ElementId]) -> u64 {
 /// the way compacting after every single small batch would). 2,000,000 is
 /// a starting point, not yet tuned.
 const HOT_COMPACT_TRIGGER: usize = 2_000_000;
+
+/// From this many cells a clear may rewrite the cube without them instead of removing them one by one (`CubePartition::remove_inside`).
+const BULK_CLEAR_MIN: usize = 10_000;
+
+/// See `Storage::compact_hot`.
+const COMPACT_SHARE: usize = 50;
+
+/// Hot rows one parallel task folds at least.
+const HOT_FOLD_CHUNK: usize = 4096;
 
 /// One cube's full data: its stored cells and any active locks --
 /// everything that needs to live behind the same lock so a write and its
@@ -615,6 +639,146 @@ impl CubePartition {
     }
 }
 
+/// Whether `path` lies inside `leaves` (`leaves[d]` = the elements of dimension `d`, `None` or none given = all of them).
+fn inside(leaves: &[Option<HashSet<ElementId>>], path: &[ElementId]) -> bool {
+    path.iter().zip(leaves).all(|(eid, set)| set.as_ref().is_none_or(|s| s.contains(eid)))
+}
+
+/// Pruning hint for cold blocks: the leading dimensions `leaves` actually restricts.
+fn leaves_prefix(leaves: &[Option<HashSet<ElementId>>]) -> Vec<Vec<u64>> {
+    let prefix: Vec<Vec<ElementId>> = leaves.iter().map_while(|set| set.as_ref()).map(|set| set.iter().copied().collect()).collect();
+    prefix_ffi(&prefix)
+}
+
+impl CubePartition {
+    /// Folds over every live cell: the cold tier block-parallel, the hot one in place. See `Storage::par_fold_cells_in`.
+    fn par_fold<A, I, F, R>(&self, prefix_ffi: &[Vec<u64>], identity: &I, fold: &F, reduce: &R) -> A
+    where
+        A: Send,
+        I: Fn() -> A + Sync + Send,
+        F: Fn(&mut A, &[ElementId], &CellValue) + Sync + Send,
+        R: Fn(A, A) -> A + Sync + Send,
+    {
+        use rayon::prelude::*;
+        let hot = &self.hot;
+        let cold_acc = match &self.cold {
+            Some(cold) if hot.total_len() == 0 => cold.par_fold(prefix_ffi, identity, fold, reduce),
+            Some(cold) => cold.par_fold(prefix_ffi, identity, &|acc: &mut A, path: &[ElementId], value: &CellValue| {
+                if !hot.shadows(path) {
+                    fold(acc, path, value);
+                }
+            }, reduce),
+            None => identity(),
+        };
+        let rows = hot.live_len();
+        let fold_rows = |mut acc: A, rows: std::ops::Range<usize>| {
+            hot.visit_live(rows, &mut |path, value| {
+                fold(&mut acc, path, value);
+                true
+            });
+            acc
+        };
+        let hot_acc = if rows >= PARALLEL_SCAN_THRESHOLD {
+            let chunks = rows.div_ceil(HOT_FOLD_CHUNK);
+            (0..chunks)
+                .into_par_iter()
+                .fold(identity, |acc, c| fold_rows(acc, c * HOT_FOLD_CHUNK..((c + 1) * HOT_FOLD_CHUNK).min(rows)))
+                .reduce(identity, reduce)
+        } else {
+            fold_rows(identity(), 0..rows)
+        };
+        reduce(cold_acc, hot_acc)
+    }
+
+    /// Removes every cell inside `leaves` without journaling it; returns how many there were. Many of them at once
+    /// (a tenth of the cube) by writing the cold run anew without them: one by one, each would be copied and get a
+    /// tombstone first.
+    fn remove_inside(&mut self, leaves: &[Option<HashSet<ElementId>>]) -> usize {
+        if leaves.iter().any(|set| set.as_ref().is_some_and(|s| s.is_empty())) {
+            return 0;
+        }
+        if leaves.iter().all(|set| set.is_none()) {
+            self.ensure_count();
+            let removed = self.live_count;
+            if removed > 0 {
+                self.touch();
+            }
+            self.clear();
+            return removed;
+        }
+        let prefix = leaves_prefix(leaves);
+        let count = |acc: &mut usize, path: &[ElementId], _: &CellValue| *acc += usize::from(inside(leaves, path));
+        let matched = self.par_fold(&prefix, &|| 0usize, &count, &|a, b| a + b);
+        if matched == 0 {
+            return 0;
+        }
+        self.touch();
+        let stored = self.cold.as_ref().map_or(0, |c| c.len()) + self.hot.live_len();
+        if matched >= BULK_CLEAR_MIN && matched >= (stored / 10).min(HOT_COMPACT_TRIGGER / 2) {
+            let keep = |path: &[ElementId]| !inside(leaves, path);
+            if let Some(cold) = &self.cold {
+                self.cold = Some(Arc::new(cold::filtered(cold, keep)));
+            }
+            // Tombstones inside go too: nothing is left in the cold run for them to hide.
+            self.hot.retain(keep);
+            self.count_dirty = true;
+            return matched;
+        }
+        for (path, _) in self.cells_inside(leaves) {
+            self.remove_cell(&path);
+        }
+        matched
+    }
+
+    /// The live cells inside `leaves`, copied.
+    fn cells_inside(&self, leaves: &[Option<HashSet<ElementId>>]) -> Vec<(CellPath, CellValue)> {
+        self.par_fold(
+            &leaves_prefix(leaves),
+            &Vec::new,
+            &|acc: &mut Vec<(CellPath, CellValue)>, path: &[ElementId], value: &CellValue| {
+                if inside(leaves, path) {
+                    acc.push((CellPath::from_slice(path), value.clone()));
+                }
+            },
+            &|mut a, mut b| {
+                a.append(&mut b);
+                a
+            },
+        )
+    }
+
+    /// Adds `old`, the value `path` had, to the undo log of every area lock that covers it.
+    fn journal(&mut self, path: &[ElementId], old: &Option<CellValue>) {
+        for lock in self.locks.iter_mut().filter(|l| !l.whole && l.covers(path)) {
+            lock.undo_log.push((path.to_vec(), old.clone()));
+        }
+    }
+
+    /// See `Storage::rewrite_area`.
+    fn rewrite_inside(&mut self, leaves: &[Option<HashSet<ElementId>>], f: impl Fn(&[ElementId], &CellValue) -> Option<CellValue>) -> usize {
+        if leaves.iter().any(|set| set.as_ref().is_some_and(|s| s.is_empty())) {
+            return 0;
+        }
+        let matched = self.cells_inside(leaves);
+        if !matched.is_empty() {
+            self.touch();
+        }
+        let journals = self.journals();
+        let count = matched.len();
+        for (path, old) in matched {
+            let new = f(&path, &old).filter(|v| !v.is_default());
+            if journals {
+                self.journal(&path, &Some(old));
+            }
+            match new {
+                Some(value) => self.set_cell(path, value),
+                None => self.remove_cell(&path),
+            }
+        }
+        count
+    }
+}
+
 /// `prefix` in the sorted canonical form `ColdRun::relevant_blocks` wants.
 fn prefix_ffi(prefix: &[Vec<ElementId>]) -> Vec<Vec<u64>> {
     prefix
@@ -794,23 +958,47 @@ impl Storage {
 
     /// Removes every stored cell for a cube without removing the cube's
     /// (possibly-empty) entry itself -- unlike `cube_destroyed`, the cube
-    /// keeps existing, just with no data. Used for clearing a whole cube
-    /// and for clearing a dimension (which clears every cube using the
-    /// dimension being cleared, since the cleared elements' ids are no
-    /// longer valid cell-path coordinates for any of them).
+    /// keeps existing, just with no data. Journaled like every other write
+    /// while an area lock exists, so that its rollback restores the area.
     pub fn clear_cube(&self, id: CubeId) {
-        if let Some(partition) = self.partition(id) {
-            let mut partition = partition.write().unwrap_or_else(unpoison);
-            partition.clear();
-            partition.touch();
+        self.clear_area(id, &[]);
+    }
+
+    /// `clear_cube` for good, without journaling: when a dimension of the cube lost all its elements, no undo log
+    /// has a cell left that could come back (see `forget_elements`).
+    pub fn reset_cube(&self, id: CubeId) {
+        if let Some(p) = self.partition(id) {
+            let mut partition = p.write().unwrap_or_else(unpoison);
+            partition.locks.iter_mut().for_each(|lock| lock.undo_log.clear());
+            partition.remove_inside(&[]);
         }
     }
 
     /// Removes every stored cell of `cube` whose path lies inside `leaves` (`leaves[d]` = the
-    /// leaf elements of dimension `d` to clear, `None` = the whole dimension); see
-    /// `rewrite_area`. Returns the number of cells removed.
+    /// leaf elements of dimension `d` to clear, `None` = the whole dimension; an empty slice: the
+    /// whole cube). Returns the number of cells removed. Journaled into every covering lock.
     pub fn clear_area(&self, cube: CubeId, leaves: &[Option<HashSet<ElementId>>]) -> usize {
-        self.rewrite_area(cube, leaves, |_, _| None)
+        let Some(p) = self.partition(cube) else { return 0 };
+        let mut partition = p.write().unwrap_or_else(unpoison);
+        if partition.journals() {
+            partition.rewrite_inside(leaves, |_, _| None)
+        } else {
+            partition.remove_inside(leaves)
+        }
+    }
+
+    /// Removes every cell of `cube` at one of `elements` in its dimension `d`, matched exactly, for good: for
+    /// elements that were deleted, or can't hold a value any more. The undo logs lose them too -- a
+    /// rollback would bring back cells of elements that don't exist. Returns the number of cells removed.
+    pub fn forget_elements(&self, cube: CubeId, d: usize, elements: &HashSet<ElementId>) -> usize {
+        let Some(p) = self.partition(cube) else { return 0 };
+        let mut partition = p.write().unwrap_or_else(unpoison);
+        for lock in &mut partition.locks {
+            lock.undo_log.retain(|(path, _)| path.get(d).is_none_or(|e| !elements.contains(e)));
+        }
+        let mut area = vec![None; d + 1];
+        area[d] = Some(elements.clone());
+        partition.remove_inside(&area)
     }
 
     /// Replaces every stored cell of `cube` whose path lies inside `leaves` with
@@ -825,62 +1013,9 @@ impl Storage {
     where
         F: Fn(&[ElementId], &CellValue) -> Option<CellValue>,
     {
-        if leaves.iter().any(|set| set.as_ref().is_some_and(|s| s.is_empty())) {
-            return 0;
-        }
         let Some(p) = self.partition(cube) else { return 0 };
         let mut partition = p.write().unwrap_or_else(unpoison);
-        // Pruning hint for cold blocks: the leading dimensions that are actually restricted.
-        let prefix_ffi: Vec<Vec<u64>> = leaves
-            .iter()
-            .map_while(|set| set.as_ref())
-            .map(|set| {
-                let mut v: Vec<u64> = set.iter().map(|e| slotmap::Key::data(e).as_ffi()).collect();
-                v.sort_unstable();
-                v
-            })
-            .collect();
-        let inside = |path: &[ElementId]| path.iter().zip(leaves).all(|(eid, set)| set.as_ref().is_none_or(|s| s.contains(eid)));
-
-        let (hot_entries, shadowed) = if partition.cold.is_some() {
-            partition.hot.live_entries_and_shadowed()
-        } else {
-            (partition.hot.live_entries(), HashSet::new())
-        };
-        let mut matched: Vec<(CellPath, CellValue)> = match &partition.cold {
-            Some(cold) => cold.par_fold(
-                &prefix_ffi,
-                &Vec::new,
-                &|acc: &mut Vec<(CellPath, CellValue)>, path: &[ElementId], value: &CellValue| {
-                    if inside(path) && !shadowed.contains(path) {
-                        acc.push((CellPath::from_slice(path), value.clone()));
-                    }
-                },
-                &|mut a, mut b| {
-                    a.append(&mut b);
-                    a
-                },
-            ),
-            None => Vec::new(),
-        };
-        matched.extend(hot_entries.into_iter().filter(|(path, _)| inside(path)));
-        if !matched.is_empty() {
-            partition.touch();
-        }
-
-        for (path, old) in &matched {
-            let new = f(path, old).filter(|v| !v.is_default());
-            if partition.journals() {
-                for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(path)) {
-                    lock.undo_log.push((path.to_vec(), Some(old.clone())));
-                }
-            }
-            match new {
-                Some(value) => partition.set_cell(path.clone(), value),
-                None => partition.remove_cell(path),
-            }
-        }
-        matched.len()
+        partition.rewrite_inside(leaves, f)
     }
 
     /// Folds this cube's entire hot tier into cold (`CubePartition::compact`)
@@ -896,6 +1031,18 @@ impl Storage {
     pub fn shrink_cube(&self, id: CubeId) {
         if let Some(partition) = self.partition(id) {
             partition.write().unwrap_or_else(unpoison).compact();
+        }
+    }
+
+    /// Compacts every cube with at least `min_hot` cells in the hot tier, unless they are less than one in
+    /// `COMPACT_SHARE` of its cells: a compaction writes the whole cube anew, too much work for a few of them.
+    pub fn compact_hot(&self, min_hot: usize) {
+        let partitions: Vec<_> = self.cubes.read().unwrap_or_else(unpoison).values().cloned().collect();
+        for p in partitions {
+            let due = |c: &CubePartition| c.hot.total_len() >= min_hot && c.hot.total_len() >= c.cold.as_ref().map_or(0, |r| r.len()) / COMPACT_SHARE;
+            if due(&p.read().unwrap_or_else(unpoison)) {
+                p.write().unwrap_or_else(unpoison).compact();
+            }
         }
     }
 
@@ -1020,19 +1167,15 @@ impl Storage {
         match self.partition(cube) {
             Some(p) => {
                 let partition = p.read().unwrap_or_else(unpoison);
-                let (hot_entries, shadowed) = if partition.cold.is_some() {
-                    partition.hot.live_entries_and_shadowed()
-                } else {
-                    (partition.hot.live_entries(), std::collections::HashSet::new())
-                };
+                let hot = &partition.hot;
                 let mut out: Vec<(CellPath, CellValue)> = match &partition.cold {
                     Some(cold) if cold.len() >= PARALLEL_SCAN_THRESHOLD => {
-                        cold.iter_parallel().into_iter().filter(|(p, _)| !shadowed.contains(p)).collect()
+                        cold.iter_parallel().into_iter().filter(|(p, _)| !hot.shadows(p)).collect()
                     }
-                    Some(cold) => cold.iter().filter(|(p, _)| !shadowed.contains(p)).collect(),
+                    Some(cold) => cold.iter().filter(|(p, _)| !hot.shadows(p)).collect(),
                     None => Vec::new(),
                 };
-                out.extend(hot_entries);
+                out.extend(hot.live_entries());
                 out
             }
             None => Vec::new(),
@@ -1075,40 +1218,9 @@ impl Storage {
         F: Fn(&mut A, &[ElementId], &CellValue) + Sync + Send,
         R: Fn(A, A) -> A + Sync + Send,
     {
-        let prefix_ffi = prefix_ffi(prefix);
-        use rayon::prelude::*;
         let Some(p) = self.partition(cube) else { return identity() };
         let partition = p.read().unwrap_or_else(unpoison);
-        let (hot_entries, shadowed) = if partition.cold.is_some() {
-            partition.hot.live_entries_and_shadowed()
-        } else {
-            (partition.hot.live_entries(), std::collections::HashSet::new())
-        };
-        let cold_acc = match &partition.cold {
-            Some(cold) if shadowed.is_empty() => cold.par_fold(&prefix_ffi, &identity, &fold, &reduce),
-            Some(cold) => cold.par_fold(&prefix_ffi, &identity, &|acc: &mut A, path: &[ElementId], value: &CellValue| {
-                if !shadowed.contains(path) {
-                    fold(acc, path, value);
-                }
-            }, &reduce),
-            None => identity(),
-        };
-        let hot_acc = if hot_entries.len() >= PARALLEL_SCAN_THRESHOLD {
-            hot_entries
-                .par_iter()
-                .fold(&identity, |mut acc, (path, value)| {
-                    fold(&mut acc, path, value);
-                    acc
-                })
-                .reduce(&identity, &reduce)
-        } else {
-            let mut acc = identity();
-            for (path, value) in &hot_entries {
-                fold(&mut acc, path, value);
-            }
-            acc
-        };
-        reduce(cold_acc, hot_acc)
+        partition.par_fold(&prefix_ffi(prefix), &identity, &fold, &reduce)
     }
 
     /// Visits stored cells one at a time, in a repeatable order (cold rows in sorted path order, then the hot tier), stopping as soon
@@ -1119,29 +1231,15 @@ impl Storage {
     pub fn scan_in_order<F: FnMut(&[ElementId], &CellValue) -> bool>(&self, cube: CubeId, prefix: &[Vec<ElementId>], mut f: F) {
         let Some(p) = self.partition(cube) else { return };
         let partition = p.read().unwrap_or_else(unpoison);
-        let (hot_entries, shadowed) = if partition.cold.is_some() {
-            partition.hot.live_entries_and_shadowed()
-        } else {
-            (partition.hot.live_entries(), std::collections::HashSet::new())
-        };
+        let hot = &partition.hot;
         if let Some(cold) = &partition.cold {
-            let prefix_ffi = prefix_ffi(prefix);
-            let mut visit_unshadowed = |path: &[ElementId], value: &CellValue| {
-                if !shadowed.is_empty() && shadowed.contains(path) {
-                    true // superseded by a newer hot entry (or deleted): skip, keep going
-                } else {
-                    f(path, value)
-                }
-            };
-            if !cold.scan_in_order(&prefix_ffi, &mut visit_unshadowed) {
+            // A cell superseded by a newer hot entry (or deleted): skip, keep going.
+            let mut visit_unshadowed = |path: &[ElementId], value: &CellValue| hot.shadows(path) || f(path, value);
+            if !cold.scan_in_order(&prefix_ffi(prefix), &mut visit_unshadowed) {
                 return;
             }
         }
-        for (path, value) in &hot_entries {
-            if !f(path, value) {
-                return;
-            }
-        }
+        hot.visit_live(0..hot.live_len(), &mut f);
     }
 
     /// A frozen view of a cube for reading it piece by piece, over many calls and without holding
@@ -1182,9 +1280,7 @@ impl Storage {
         partition.touch();
         if partition.journals() {
             let old = partition.get_cell(path.as_slice());
-            for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
-                lock.undo_log.push((path.clone(), old.clone()));
-            }
+            partition.journal(&path, &old);
         }
         if value.is_default() {
             partition.remove_cell(path.as_slice());
@@ -1229,9 +1325,7 @@ impl Storage {
         for (path, value) in entries {
             if partition.journals() {
                 let old = partition.get_cell(path.as_slice());
-                for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
-                    lock.undo_log.push((path.clone(), old.clone()));
-                }
+                partition.journal(&path, &old);
             }
             if value.is_default() {
                 partition.remove_cell(path.as_slice());
@@ -1241,40 +1335,81 @@ impl Storage {
         }
     }
 
-    /// Atomically reads a leaf cell's current numeric value (a missing or
-    /// non-numeric cell counts as `0.0`, the usual add-mode semantics),
-    /// adds `delta`, and writes the result back -- all under
-    /// one partition-lock acquisition, so a concurrent write to the same
-    /// cell can never land between the read and the write the way it
-    /// could if a caller did `get` then `record_and_set` as two separate
-    /// calls. Journals into covering locks exactly like `record_and_set`.
-    /// Returns the new value. Numeric-only and leaf-only by design -- a
-    /// consolidated coordinate
-    /// has no single stored value to add to in the first place.
+    /// `add_and_record_many` for one cell, whatever the result. Returns the new value.
     pub fn add_and_record(&self, cube: CubeId, path: Vec<ElementId>, delta: f64) -> f64 {
-        let partition_arc = self.partition_or_create(cube);
-        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
-        partition.touch();
-        let old = partition.get_cell(path.as_slice());
-        let old_numeric = match &old {
-            Some(CellValue::Numeric(v)) => *v,
-            _ => 0.0,
-        };
-        let new_value = old_numeric + delta;
-        if partition.journals() {
-            for lock in partition.locks.iter_mut().filter(|l| !l.whole && l.covers(&path)) {
-                lock.undo_log.push((path.clone(), old.clone()));
-            }
-        }
-        if CellValue::Numeric(new_value).is_default() {
-            partition.remove_cell(path.as_slice());
-        } else {
-            partition.set_cell(path.into(), CellValue::Numeric(new_value));
-        }
-        new_value
+        self.add_many(cube, vec![(path, delta)], false).expect("only refused when asked to check")[0]
     }
 
-    /// Every active lock on a cube, in creation order.
+    /// Adds a number to many leaf cells (a missing or non-numeric cell counts as `0.0`, the usual
+    /// add-mode semantics) under one partition-lock acquisition: no other write lands between
+    /// reading and writing, and a reader sees all of them or none. The old values are looked up
+    /// together, in one pass over the cold tier. Journals like `record_and_set`; a path given
+    /// several times gets the sum of its numbers in one write. With `finite_only`, `Err(index)`
+    /// of an entry whose cell would no longer be a finite number, and nothing is written.
+    pub fn add_and_record_many(&self, cube: CubeId, entries: Vec<(Vec<ElementId>, f64)>, finite_only: bool) -> Result<(), usize> {
+        self.add_many(cube, entries, finite_only).map(drop)
+    }
+
+    fn add_many(&self, cube: CubeId, entries: Vec<(Vec<ElementId>, f64)>, finite_only: bool) -> Result<Vec<f64>, usize> {
+        // One entry per path, in the order they first appear: (its last index, the sum).
+        let mut sums: Vec<(usize, f64)> = Vec::with_capacity(entries.len());
+        let mut paths: Vec<&[ElementId]> = Vec::with_capacity(entries.len());
+        let mut known: HashMap<&[ElementId], usize> = HashMap::with_capacity(entries.len());
+        for (i, (path, delta)) in entries.iter().enumerate() {
+            match known.entry(path) {
+                std::collections::hash_map::Entry::Occupied(at) => {
+                    let sum = &mut sums[*at.get()];
+                    *sum = (i, sum.1 + delta);
+                }
+                std::collections::hash_map::Entry::Vacant(at) => {
+                    at.insert(sums.len());
+                    sums.push((i, *delta));
+                    paths.push(path);
+                }
+            }
+        }
+        let partition_arc = self.partition_or_create(cube);
+        let mut partition = partition_arc.write().unwrap_or_else(unpoison);
+        let old = partition.get_cells_many(&paths);
+        let new: Vec<f64> = old
+            .iter()
+            .zip(&sums)
+            .map(|(old, (_, delta))| match old {
+                Some(CellValue::Numeric(v)) => v + delta,
+                _ => *delta,
+            })
+            .collect();
+        if finite_only {
+            if let Some(at) = new.iter().position(|v| !v.is_finite()) {
+                return Err(sums[at].0);
+            }
+        }
+        if !paths.is_empty() {
+            partition.touch();
+        }
+        let journals = partition.journals();
+        for ((path, old), &value) in paths.iter().zip(&old).zip(&new) {
+            if journals {
+                partition.journal(path, old);
+            }
+            if value == 0.0 {
+                partition.remove_cell(path);
+            } else {
+                partition.set_cell(CellPath::from_slice(path), CellValue::Numeric(value));
+            }
+        }
+        Ok(new)
+    }
+
+    /// Hands a cube's active locks to `f`, in creation order, without copying them: an undo log can be large.
+    pub fn with_locks<T>(&self, cube: CubeId, f: impl FnOnce(&[CubeLock]) -> T) -> T {
+        match self.partition(cube) {
+            Some(p) => f(&p.read().unwrap_or_else(unpoison).locks),
+            None => f(&[]),
+        }
+    }
+
+    /// Every active lock on a cube, in creation order, copied with its undo log (see `with_locks`).
     pub fn locks_for(&self, cube: CubeId) -> Vec<CubeLock> {
         match self.partition(cube) {
             Some(p) => p.read().unwrap_or_else(unpoison).locks.clone(),
@@ -2994,5 +3129,98 @@ mod cube_view_tests {
         let mut cells = 0;
         while view.read_chunk(&mut position, |_, _| cells += 1) {}
         assert!((1..=256).contains(&cells), "only the block(s) of that element: {cells}");
+    }
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+    use slotmap::SlotMap;
+
+    /// A cube of 60 x 50 x 20 cells (60,000), `cold` of them compacted, the rest and some deletions and changes on top.
+    fn cube(cold: usize) -> (Storage, CubeId, [Vec<ElementId>; 3]) {
+        let mut cubes: SlotMap<CubeId, ()> = SlotMap::default();
+        let id = cubes.insert(());
+        let mut elements: SlotMap<ElementId, ()> = SlotMap::default();
+        let dims = [60, 50, 20].map(|n| (0..n).map(|_| elements.insert(())).collect::<Vec<_>>());
+        let storage = Storage::new();
+        storage.cube_created(id, 3);
+        for i in 0..60_000usize {
+            if i == cold {
+                storage.shrink_cube(id);
+                (0..cold).step_by(7).for_each(|j| storage.set(id, path(&dims, j), CellValue::Numeric(0.0)));
+                (0..cold).step_by(5).for_each(|j| storage.set(id, path(&dims, j), CellValue::Numeric(-1.0)));
+            }
+            storage.set(id, path(&dims, i), if i % 11 == 0 { CellValue::String(format!("t{i}")) } else { CellValue::Numeric(i as f64 + 1.0) });
+        }
+        (storage, id, dims)
+    }
+
+    fn path(dims: &[Vec<ElementId>; 3], i: usize) -> Vec<ElementId> {
+        vec![dims[0][i / 1000], dims[1][i / 20 % 50], dims[2][i % 20]]
+    }
+
+    fn cells(storage: &Storage, id: CubeId) -> HashMap<CellPath, String> {
+        let all: HashMap<_, _> = storage.iter_cube(id).into_iter().map(|(p, v)| (p, format!("{v:?}"))).collect();
+        let folded = storage.par_fold_cells(id, HashMap::new, |acc: &mut HashMap<CellPath, String>, p, v| drop(acc.insert(p.into(), format!("{v:?}"))), |mut a, b| {
+            a.extend(b);
+            a
+        });
+        let mut scanned = HashMap::new();
+        storage.scan_in_order(id, &[], |p, v| scanned.insert(CellPath::from_slice(p), format!("{v:?}")).is_none());
+        assert!(all == folded && all == scanned, "every way to read gives the same cells");
+        assert_eq!(storage.filled_count(id), all.len());
+        all
+    }
+
+    /// Clearing an area gives what removing its cells one by one does, whichever way it is done.
+    #[test]
+    fn clearing_an_area_leaves_exactly_the_cells_outside() {
+        for cold in [0, 30_000, 59_999] {
+            for (d, taken) in [(0, 1), (0, 25), (1, 20), (2, 19)] {
+                let (storage, id, dims) = cube(cold);
+                let set: HashSet<ElementId> = dims[d][..taken].iter().copied().collect();
+                let mut leaves = vec![None; 3];
+                leaves[d] = Some(set.clone());
+                let mut expected = cells(&storage, id);
+                let before = expected.len();
+                expected.retain(|p, _| !set.contains(&p[d]));
+                assert_eq!(storage.clear_area(id, &leaves), before - expected.len());
+                assert!(cells(&storage, id) == expected, "cold {cold}, dimension {d}, {taken} elements");
+                // Nothing deleted comes back, and the cube goes on working.
+                storage.set(id, path(&dims, 0), CellValue::Numeric(42.0));
+                storage.shrink_cube(id);
+                expected.insert(path(&dims, 0).into(), format!("{:?}", CellValue::Numeric(42.0)));
+                assert!(cells(&storage, id) == expected);
+            }
+            let (storage, id, _) = cube(cold);
+            let before = cells(&storage, id).len();
+            assert_eq!(storage.clear_area(id, &[None, None, None]), before);
+            assert!(cells(&storage, id).is_empty());
+        }
+    }
+
+    #[test]
+    fn adding_many_equals_adding_one_by_one() {
+        let (many, id, dims) = cube(30_000);
+        let (single, id2, dims2) = cube(30_000);
+        let deltas = |dims: &[Vec<ElementId>; 3]| (0..40_000usize).map(|i| (path(dims, i * 13 % 35_000), (i % 9) as f64 - 4.0)).collect::<Vec<_>>();
+        many.add_and_record_many(id, deltas(&dims), true).unwrap();
+        for (path, delta) in deltas(&dims2) {
+            single.add_and_record(id2, path, delta);
+        }
+        assert!(cells(&many, id) == cells(&single, id2));
+    }
+
+    #[test]
+    fn a_save_compacts_only_cubes_with_enough_new_cells() {
+        let hot = |s: &Storage, id| s.memory(id).unwrap().hot_cells;
+        let (storage, id, _) = cube(0);
+        storage.compact_hot(60_001);
+        assert_eq!(hot(&storage, id), 60_000);
+        let before = cells(&storage, id);
+        storage.compact_hot(50_000);
+        assert_eq!(hot(&storage, id), 0);
+        assert!(cells(&storage, id) == before);
     }
 }

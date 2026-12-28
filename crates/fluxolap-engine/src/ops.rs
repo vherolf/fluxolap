@@ -389,6 +389,16 @@ pub fn write_cell(
     write_cell_with_limit(dimensions, storage, cube_id, cube, path, raw_value, splash_cell_limit())
 }
 
+/// Refuses a number that isn't one any more: beyond the range of a double it would be stored as
+/// infinity, which has no JSON form and spoils every sum it is part of.
+fn finite(v: f64) -> Result<f64, FluxolapError> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err(FluxolapError::splash_not_possible("a value would be beyond the range of a number"))
+    }
+}
+
 /// How a write onto a consolidated coordinate is distributed onto its base cells (Palo/Jedox's splash modes). A write onto
 /// a base cell sets it in every mode except `AddEach` (adds) and `Percent` (changes by a percentage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -457,6 +467,16 @@ pub fn write_cell_mode(
     if mode == SplashMode::Percent {
         let leaves: Vec<Option<HashSet<ElementId>>> = per_dim_weights.iter().map(|w| Some(w.keys().copied().collect())).collect();
         let factor = 1.0 + value / 100.0;
+        let largest = storage.par_fold_cells(
+            cube_id,
+            || 0.0f64,
+            |acc: &mut f64, path: &[ElementId], value: &CellValue| match value {
+                CellValue::Numeric(v) if path.iter().zip(&per_dim_weights).all(|(e, w)| w.contains_key(e)) => *acc = acc.max(v.abs()),
+                _ => {}
+            },
+            f64::max,
+        );
+        finite(largest * factor)?;
         storage.rewrite_area(cube_id, &leaves, |_, old| match old {
             CellValue::Numeric(v) => Some(CellValue::Numeric(v * factor)),
             other => Some(other.clone()),
@@ -470,9 +490,9 @@ pub fn write_cell_mode(
             if weight_sum == 0.0 {
                 return Err(FluxolapError::splash_not_possible("sum of weights is 0.0, cannot splash"));
             }
-            value / weight_sum
+            finite(value / weight_sum)?
         }
-        _ => value,
+        _ => finite(value)?,
     };
     for_each_base_chunk(&per_dim, limit, |paths| {
         let cells: Vec<(Vec<ElementId>, CellValue)> = paths
@@ -530,6 +550,12 @@ pub fn copy_slice(
             a
         },
     );
+    // Before the target is cleared.
+    for (_, value) in &cells {
+        if let CellValue::Numeric(x) = value {
+            finite(*x)?;
+        }
+    }
     let mut area: Vec<Option<HashSet<ElementId>>> = vec![None; cube.dimensions.len()];
     area[dim_index] = Some(HashSet::from([to]));
     storage.clear_area(cube_id, &area);
@@ -602,6 +628,7 @@ pub fn write_cell_with_limit(
     let target: f64 = raw_value
         .parse()
         .map_err(|_| FluxolapError::invalid_coordinates("splash value must be numeric for a consolidated coordinate"))?;
+    finite(target)?;
 
     let per_dim_weights: Vec<HashMap<ElementId, f64>> = cube
         .dimensions
@@ -624,23 +651,26 @@ pub fn write_cell_with_limit(
         }
         Some(combined)
     };
-    // (weighted sum, number of numeric cells, sum of their combined weights)
-    let (old_sum, old_count, old_weights): (f64, usize, f64) = storage.par_fold_cells_in(
+    // (weighted sum, number of numeric cells, sum of their combined weights, largest value)
+    let (old_sum, old_count, old_weights, largest): (f64, usize, f64, f64) = storage.par_fold_cells_in(
         cube_id,
         &prefix,
-        || (0.0f64, 0usize, 0.0f64),
-        |acc: &mut (f64, usize, f64), stored_path: &[ElementId], value: &CellValue| {
+        || (0.0f64, 0usize, 0.0f64, 0.0f64),
+        |acc: &mut (f64, usize, f64, f64), stored_path: &[ElementId], value: &CellValue| {
             let CellValue::Numeric(v) = value else { return };
             let Some(w) = combined_weight(stored_path) else { return };
             acc.0 += v * w;
             acc.1 += 1;
             acc.2 += w;
+            acc.3 = acc.3.max(v.abs());
         },
-        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
+        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3.max(b.3)),
     );
+    finite(old_sum)?;
 
     if old_sum != 0.0 {
-        let factor = target / old_sum;
+        let factor = finite(target / old_sum)?;
+        finite(largest * factor)?;
         storage.rewrite_area(cube_id, &leaves, |_, value| match value {
             CellValue::Numeric(v) => Some(CellValue::Numeric(v * factor)),
             CellValue::String(_) => None,
@@ -657,7 +687,7 @@ pub fn write_cell_with_limit(
         if old_weights == 0.0 {
             return Err(FluxolapError::splash_not_possible("the stored values sum to 0 and their weights cancel out, cannot splash"));
         }
-        let value = target / old_weights;
+        let value = finite(target / old_weights)?;
         storage.rewrite_area(cube_id, &leaves, |path, old| match old {
             CellValue::Numeric(_) if combined_weight(path).is_some() => Some(CellValue::Numeric(value)),
             _ => Some(old.clone()),
@@ -679,7 +709,7 @@ pub fn write_cell_with_limit(
     if weight_sum == 0.0 {
         return Err(FluxolapError::splash_not_possible("sum of weights is 0.0, cannot splash"));
     }
-    let value = CellValue::Numeric(target / weight_sum);
+    let value = CellValue::Numeric(finite(target / weight_sum)?);
     let n = cells.expect("checked above");
     // Written in chunks, not as one list of every base cell: the list costs ~100 bytes per
     // cell on top of the storage itself, while a chunk keeps the peak close to the stored
@@ -1155,6 +1185,9 @@ mod tests {
         storage.record_and_set(cube_id, vec![l[1], m[0]], CellValue::Numeric(1.0));
         assert_eq!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[1], l[2], 1.0).unwrap(), 1);
         assert_eq!(storage.get(cube_id, &[l[2], m[1]]), None, "the target slice is exactly the source's");
+        let count = storage.filled_count(cube_id);
+        assert!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[0], l[2], f64::MAX).is_err(), "beyond the range of a number");
+        assert_eq!(storage.filled_count(cube_id), count, "refused before the target is cleared");
         assert!(copy_slice(&dims, &storage, cube_id, &cube, 0, total, l[2], 1.0).is_err(), "not from a consolidation");
         assert!(copy_slice(&dims, &storage, cube_id, &cube, 0, l[2], l[2], 1.0).is_err(), "not onto itself");
     }

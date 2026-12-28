@@ -759,13 +759,17 @@ pub struct CellExportQuery {
 /// list per dimension: the stored cells whose element in every dimension is
 /// in its list, where a consolidated element stands for its base elements
 /// and an empty list for all of the dimension's base elements.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CellStreamQuery {
     pub area: Option<Vec<Vec<Ref>>>,
     /// Only numeric or only string cells.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<CellKind>,
+    /// `false`: the elements of `area` as they are, a consolidated one for
+    /// itself (not its base elements) and an empty list for all elements.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub consolidate: bool,
 }
 
 /// A read of many cells: either explicit `paths`, or an `area` (one list
@@ -781,6 +785,11 @@ pub struct CellQuery {
     /// servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_empty: bool,
+    /// `false` reads the value stored at each path itself, also at a
+    /// consolidated coordinate, instead of the sum of its base cells: the
+    /// attributes of consolidated elements in an attribute cube.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub consolidate: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

@@ -826,6 +826,18 @@ pub(crate) fn merge(old: Option<&ColdRun>, hot_sorted: &[(CellPath, CellValue)],
     builder.finish()
 }
 
+/// `old` without the rows `keep` refuses.
+pub(crate) fn filtered(old: &ColdRun, keep: impl Fn(&[ElementId]) -> bool) -> ColdRun {
+    let mut builder = ColdRunBuilder::new(old.n_dims);
+    old.scan_in_order(&[], &mut |path, value| {
+        if keep(path) {
+            builder.push(path, value);
+        }
+        true
+    });
+    builder.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

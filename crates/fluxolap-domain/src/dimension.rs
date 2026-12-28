@@ -564,6 +564,65 @@ impl Dimension {
         Ok(())
     }
 
+    /// `move_element` for many elements, applied in order, with the same result: one call each would
+    /// renumber the dimension once per element. Nothing is moved if one of them doesn't exist.
+    pub fn move_elements(&mut self, moves: &[(ElementId, u32)]) -> Result<(), DomainError> {
+        if let &[(id, position)] = moves {
+            return self.move_element(id, position);
+        }
+        if moves.iter().any(|&(id, _)| !self.elements.contains_key(id)) {
+            return Err(DomainError::NotFound);
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        // The order, in blocks, and which block each element is in: a move touches two blocks and
+        // walks the list of blocks once.
+        const BLOCK: usize = 512;
+        type Blocks = (Vec<Vec<ElementId>>, HashMap<ElementId, usize>);
+        fn blocks(order: &[ElementId]) -> Blocks {
+            let blocks: Vec<Vec<ElementId>> = order.chunks(BLOCK).map(<[ElementId]>::to_vec).collect();
+            let block_of = blocks.iter().enumerate().flat_map(|(b, ids)| ids.iter().map(move |&id| (id, b))).collect();
+            (blocks, block_of)
+        }
+        let mut order: Vec<(u32, ElementId)> = self.elements.iter().map(|(id, e)| (e.position, id)).collect();
+        order.sort_unstable();
+        let order: Vec<ElementId> = order.into_iter().map(|(_, id)| id).collect();
+        let last = order.len() - 1;
+        let (mut list, mut block_of) = blocks(&order);
+        for &(id, position) in moves {
+            let from = block_of[&id];
+            let at = list[from].iter().position(|&e| e == id).expect("listed in its block");
+            list[from].remove(at);
+            let mut at = (position as usize).min(last);
+            let mut to = 0;
+            while at > list[to].len() {
+                at -= list[to].len();
+                to += 1;
+            }
+            list[to].insert(at, id);
+            block_of.insert(id, to);
+            if list[to].len() > 4 * BLOCK {
+                (list, block_of) = blocks(&list.concat());
+            }
+        }
+        let mut changed = false;
+        for (position, id) in list.into_iter().flatten().enumerate() {
+            let element = self.elements.get_mut(id).expect("listed above");
+            changed |= element.position != position as u32;
+            element.position = position as u32;
+        }
+        if changed {
+            self.changed();
+        }
+        Ok(())
+    }
+
+    /// The elements that have children.
+    pub fn consolidated(&self) -> HashSet<ElementId> {
+        self.relations.children.iter().filter(|(_, children)| !children.is_empty()).map(|(&id, _)| id).collect()
+    }
+
     pub fn find_element_by_position(&self, position: u32) -> Option<ElementId> {
         self.elements.iter().find(|(_, e)| e.position == position).map(|(id, _)| id)
     }
@@ -843,6 +902,22 @@ mod tests {
         let mut t = DimensionTable::new();
         let id = t.create(db, "Regions", DIM_TYPE_NORMAL).unwrap();
         t.get(id).unwrap().clone()
+    }
+
+    #[test]
+    fn moving_many_elements_equals_moving_them_one_by_one() {
+        let mut many = new_dim();
+        let ids: Vec<ElementId> = (0..3000).map(|i| many.create_element(&format!("e{i}"), 1).unwrap()).collect();
+        let mut single = many.clone();
+        // Many to the same place too, so that a block outgrows its size.
+        let moves: Vec<(ElementId, u32)> = (0..6000usize).map(|i| (ids[i * 7919 % 3000], if i % 3 == 0 { 1700 } else { (i * 104_729 % 3100) as u32 })).collect();
+        many.move_elements(&moves).unwrap();
+        for &(id, position) in &moves {
+            single.move_element(id, position).unwrap();
+        }
+        assert!(ids.iter().all(|&id| many.get_element(id).unwrap().position == single.get_element(id).unwrap().position));
+        many.destroy_element(ids[0]).unwrap();
+        assert!(matches!(many.move_elements(&[(ids[1], 0), (ids[0], 1)]), Err(DomainError::NotFound)));
     }
 
     #[test]

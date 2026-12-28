@@ -1,6 +1,8 @@
 use fluxolap_engine::AppState;
 use std::path::{Path, PathBuf};
+use std::future::IntoFuture;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Port defaults to 7777, the port OLAP clients traditionally expect.
 /// Override with `FLUXOLAP_PORT` (`value`; unset or blank is the default).
@@ -10,6 +12,16 @@ fn listen_port(value: Option<&str>) -> Result<u16, String> {
     match value.map(str::trim).filter(|v| !v.is_empty()) {
         None => Ok(7777),
         Some(v) => v.parse().map_err(|_| format!("FLUXOLAP_PORT is not a port number: {v:?}")),
+    }
+}
+
+/// How long a stop waits for requests that are still being answered: `FLUXOLAP_SHUTDOWN_WAIT` seconds, by default
+/// 5. Then the databases are saved in any case: a client that stops reading its answer would hold the save up until
+/// the server is killed (`docker stop` does that after 10 seconds).
+fn shutdown_wait(value: Option<&str>) -> Result<Duration, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(Duration::from_secs(5)),
+        Some(v) => v.parse().map(Duration::from_secs).map_err(|_| format!("FLUXOLAP_SHUTDOWN_WAIT is not a number of seconds: {v:?}")),
     }
 }
 
@@ -156,6 +168,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let shutdown_wait = match shutdown_wait(std::env::var_os("FLUXOLAP_SHUTDOWN_WAIT").map(|v| v.to_string_lossy().into_owned()).as_deref()) {
+        Ok(wait) => wait,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let data_dir = data_dir_path();
 
     if let Some(dir) = data_dir.as_deref().filter(|dir| dir.is_dir()) {
@@ -200,33 +219,50 @@ async fn main() -> ExitCode {
         cors: fluxolap_api::Cors::parse(&std::env::var("FLUXOLAP_CORS_ORIGINS").unwrap_or_default()),
         ui_dir: ui_dir(),
         examples_dirs: examples_dirs(),
+        hosts: fluxolap_api::Hosts::parse(&std::env::var("FLUXOLAP_ALLOWED_HOSTS").unwrap_or_default(), &host),
     };
+    if let fluxolap_api::Hosts::Only(names) = &options.hosts {
+        tracing::info!("answering to localhost, IP addresses and the names {names:?} (FLUXOLAP_ALLOWED_HOSTS)");
+    }
     if options.cors != fluxolap_api::Cors::Off {
         tracing::info!("CORS enabled for {:?}", options.cors);
     }
     if let Some(dir) = &options.ui_dir {
         tracing::info!("serving the web app in {} at /ui", dir.display());
     }
-    axum::serve(listener, fluxolap_api::router_with(state.clone(), options))
-        .with_graceful_shutdown(shutdown_signal(state.clone()))
-        .await
-        .expect("server error");
+    let (stopping, stop) = tokio::sync::oneshot::channel();
+    let signal = shutdown_signal(state.clone());
+    let serve = axum::serve(listener, fluxolap_api::router_with(state.clone(), options)).with_graceful_shutdown(async move {
+        signal.await;
+        let _ = stopping.send(());
+    });
+    let too_late = async move {
+        let _ = stop.await;
+        tokio::time::sleep(shutdown_wait).await;
+    };
+    tokio::select! {
+        result = serve.into_future() => result.expect("server error"),
+        () = too_late => tracing::warn!("requests still open {} s after the stop: not waiting for them any longer", shutdown_wait.as_secs()),
+    }
 
+    let mut code = 0;
     if data_dir.is_some() {
-        match state.save_all() {
+        // Twice: a request still running may have written something during the first save. Without that, the second has nothing to do.
+        match state.save_all().and_then(|()| state.save_all()) {
             Ok(()) => tracing::info!("saved state"),
             Err(e) => {
                 tracing::error!("failed to save state: {e}");
-                return ExitCode::FAILURE;
+                code = 1;
             }
         }
     }
-    ExitCode::SUCCESS
+    // Not by returning: that would wait for the threads of requests still running.
+    std::process::exit(code)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_writable, listen_port};
+    use super::{check_writable, listen_port, shutdown_wait};
 
     #[test]
     fn the_write_check_leaves_nothing_behind() {
@@ -236,6 +272,13 @@ mod tests {
         check_writable(&dir).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_shutdown_wait_is_a_number_of_seconds() {
+        assert_eq!(shutdown_wait(None).unwrap().as_secs(), 5);
+        assert_eq!(shutdown_wait(Some(" 0 ")).unwrap().as_secs(), 0);
+        assert!(shutdown_wait(Some("5s")).is_err());
     }
 
     #[test]

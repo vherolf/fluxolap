@@ -6,13 +6,12 @@ fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sw
 
 ## Open (checked against the code on 2026-12-28)
 
-- **No `spawn_blocking`** for database export, cell reads and writes and element writes: they run on tokio workers. Saves, imports and the streamed cell export already use it.
 - **Undo log of an area lock** grows without bound until the lock is committed or rolled back.
 - **`with_dimension_copy`** clones the whole dimension on every element write.
 
 ## Suggested order
 
-`spawn_blocking` for the remaining heavy work, then the dimension clone and a limit for the undo log.
+A limit for the undo log, then the dimension clone.
 
 ## Verification once fixes are made
 
@@ -21,6 +20,20 @@ fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sw
 ## Done
 
 Fixed on 2026-12-28, each with a test unless noted:
+
+- **Added cells lost by a save**: a batch with `"mode": "add"` marked the database dirty before it wrote, so a save in between took the mark and later saves skipped the rest. Marked after the write now. The batch is also written in one go (`Storage::add_and_record_many`: 200,000 cells about 100 instead of 312 ms, and no reader sees half of it).
+- **Shutdown held up by a client**: the server waited for every open response before it saved. Now 5 seconds at most (`FLUXOLAP_SHUTDOWN_WAIT`). The setting has a test; the shutdown itself was tried with a client that stopped reading an export (saved and gone after 5.3 seconds, before: still running after 15 with nothing saved).
+- **Rollback**: it no longer restores cells of elements deleted meanwhile (`Storage::forget_elements` cleans the undo logs too), and `DELETE .../cells` under an area lock can be rolled back like `cells/clear`.
+- **Half-done changes**: a dimension whose attribute cube's name is taken is not created or renamed at all (409 before the first change).
+- **Cells of a base element that gets children** are deleted, except in attribute cubes. They were hidden: not in any total, but counted, exported, and back when the children were removed.
+- **Rename and delete against saving**: renaming a database marks it dirty, so a registry rebuilt from the files has the new name; deleting one waits for its running save, which would have left the file behind.
+- **Numbers beyond the range of a double** are refused (422) in `add`, splash and slice copies instead of being stored as infinity and read as `null`. A total of stored values can still be beyond it.
+- **Requests from other web sites** are refused by `Origin`, and by `Host` against DNS rebinding (`FLUXOLAP_ALLOWED_HOSTS`): an import, a save or a lock's commit needed no permission from the server before. `guard.rs`.
+- **Reads of newly written cells**: they were copied for every read. Read in place now, 1.9 million uncompacted cells: one total 113 -> 1.5 ms, the first 1,000 cells 40 -> under 0.1 ms. A save compacts a cube with 50,000 of them or more (at least 2 % of the cube), and `POST .../cubes/{cube}/compact` does it on request.
+- **Clearing a large area** without area locks drops or rewrites the data instead of marking each cell (2.2 million cells: 1.8 s and 1 GB more memory before; under a millisecond for the whole cube now).
+- **`"consolidate": false`** in `cells/query` and `cells/export` reads what is stored at consolidated elements, the counterpart of `"splash": false`.
+- **Every handler that touches a database runs on a blocking thread** (`respond`, `error.rs`), also the light ones: they wait for locks that heavy requests hold, and with all answering threads waiting the server answered nothing.
+- **Smaller**: moving many elements in one batch is linear (20,000: 305 -> 13 ms); listing locks doesn't copy their undo logs; a save writes straight into the compressor; example files already imported are not loaded again at the start (the last three without a test of their own).
 
 - **What the engine provisions is protected**: the REST API refuses (409, `cube_undeletable`, `dimension_undeletable`) to delete the attribute cube and attribute dimension of an existing dimension and the system dimension, and to rename them (`cube_unrenamable`, `dimension_unrenamable`): they are found by their names. They still go and are renamed with their dimension. A client's own cubes of type attribute or system are not protected. In `provision` (`destroy_cube`, `rename_cube`), so an embedding application that provisions by itself is not affected. Test: `api.rs`.
 - **Dockerfile**: Rust version pinned, on the Debian release the image runs on (`rust:1-slim` had moved to a newer one: built against glibc 2.41, run with 2.36); checksum for trunk; user 10001 instead of root; health check; `.dockerignore`. **Existing data folders belong to root** and have to be given to that user, or the container run with `--user` (README). The server checks at its start that it can write to the data directory; it noticed only when saving. Built and tried by hand.

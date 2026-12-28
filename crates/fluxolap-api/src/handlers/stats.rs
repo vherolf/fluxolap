@@ -3,6 +3,7 @@
 //! no cell scans, and a database that isn't loaded stays unloaded.
 
 use crate::dto::{CubeStats, DatabaseStats, MemoryStats, ObjectType, RequestStats, ServerStats, TotalStats};
+use crate::error::{ApiResult, respond};
 use axum::extract::{Extension, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -85,8 +86,11 @@ pub async fn track(metrics: Arc<Metrics>, request: Request, next: Next) -> Respo
 
 /// The server's memory, its databases and cubes, and request counters.
 #[utoipa::path(get, path = "/api/v1/stats", tag = "server", responses((status = 200, body = ServerStats)))]
-pub async fn stats(State(state): State<AppState>, Extension(metrics): Extension<Arc<Metrics>>) -> axum::Json<ServerStats> {
-    axum::Json(collect_stats(&state, metrics.snapshot(), metrics.started.elapsed().as_secs()))
+pub async fn stats(State(state): State<AppState>, Extension(metrics): Extension<Arc<Metrics>>) -> ApiResult<Response> {
+    respond(move || {
+        Ok(axum::Json(collect_stats(&state, metrics.snapshot(), metrics.started.elapsed().as_secs())))
+    })
+    .await
 }
 
 /// The server's statistics without HTTP: what `GET /api/v1/stats` answers, for
@@ -122,7 +126,7 @@ pub fn collect_stats(state: &AppState, requests: RequestStats, uptime_secs: u64)
                         cold_cells: memory.cold_cells,
                         hot_bytes: memory.hot_bytes as u64,
                         cold_bytes: memory.cold_bytes as u64,
-                        locks: ld.storage.locks_for(cube_id).len(),
+                        locks: ld.storage.with_locks(cube_id, <[_]>::len),
                     };
                     stats.cells += cube_stats.cells;
                     stats.bytes += cube_stats.hot_bytes + cube_stats.cold_bytes;

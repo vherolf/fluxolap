@@ -14,6 +14,8 @@ mod docs;
 pub use docs::SWAGGER_UI_VERSION;
 pub use fluxolap_api_types as dto;
 pub mod error;
+mod guard;
+pub use guard::Hosts;
 mod handlers;
 /// The statistics of `GET /api/v1/stats` without HTTP, for a host that embeds the engine.
 pub use handlers::stats::collect_stats;
@@ -42,7 +44,7 @@ pub const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
         dimensions::list, dimensions::create, dimensions::get, dimensions::update, dimensions::delete,
         elements::list, elements::create, elements::upsert, elements::update_many, elements::delete_many, elements::clear,
         elements::get, elements::update, elements::delete,
-        cubes::list, cubes::create, cubes::get, cubes::update, cubes::delete,
+        cubes::list, cubes::create, cubes::get, cubes::update, cubes::delete, cells::compact,
         cells::export, cells::export_stream, cells::clear_area, cells::query, cells::write_many, cells::clear, cells::get, cells::put,
         locks::list, locks::create, locks::get, locks::commit, locks::rollback,
         examples::list, examples::import,
@@ -71,6 +73,8 @@ pub struct Options {
     pub ui_dir: Option<std::path::PathBuf>,
     /// Directories whose database files `GET /examples` offers to import.
     pub examples_dirs: Vec<std::path::PathBuf>,
+    /// Which names the server answers to (the `Host` header).
+    pub hosts: Hosts,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -126,6 +130,7 @@ pub fn router_with(state: AppState, options: Options) -> Router {
         .route(&format!("{db}/dimensions/:dim/elements/:el"), get(elements::get).patch(elements::update).delete(elements::delete))
         .route(&format!("{db}/cubes"), get(cubes::list).post(cubes::create))
         .route(&format!("{db}/cubes/:cube"), get(cubes::get).patch(cubes::update).delete(cubes::delete))
+        .route(&format!("{db}/cubes/:cube/compact"), post(cells::compact))
         .route(&format!("{db}/cubes/:cube/cells"), get(cells::export).put(cells::write_many).delete(cells::clear))
         .route(&format!("{db}/cubes/:cube/cells/query"), post(cells::query))
         .route(&format!("{db}/cubes/:cube/cells/export"), post(cells::export_stream))
@@ -147,6 +152,7 @@ pub fn router_with(state: AppState, options: Options) -> Router {
             .route("/ui", get(|| async { Redirect::permanent("/ui/") }))
             .nest_service("/ui/", tower_http::services::ServeDir::new(dir).append_index_html_on_directories(true));
     }
+    let guard = std::sync::Arc::new(guard::Guard { hosts: options.hosts, cors: options.cors.clone() });
     let metrics = std::sync::Arc::new(stats::Metrics::default());
     let tracked = metrics.clone();
     let app = app
@@ -155,6 +161,7 @@ pub fn router_with(state: AppState, options: Options) -> Router {
         .layer(axum::Extension(examples::ExampleDirs(std::sync::Arc::new(options.examples_dirs))))
         .layer(axum::Extension(metrics))
         .layer(axum::middleware::from_fn(move |request, next| stats::track(tracked.clone(), request, next)))
+        .layer(axum::middleware::from_fn(move |request, next| guard::check(guard.clone(), request, next)))
         .with_state(state);
     match cors_layer(&options.cors) {
         Some(layer) => app.layer(layer),
