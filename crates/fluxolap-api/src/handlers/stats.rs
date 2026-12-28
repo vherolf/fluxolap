@@ -46,15 +46,33 @@ fn counted(path: &str) -> bool {
     path.starts_with("/api/v1/") && path != "/api/v1/stats" && !path.starts_with("/api/v1/docs") && path != "/api/v1/openapi.json"
 }
 
+/// One request being answered: counted in `in_flight` until dropped. A client
+/// that disconnects drops the request's future where it stands, so code after
+/// the `await` is not a place to count down.
+struct InFlight(Arc<Metrics>);
+
+impl InFlight {
+    fn start(metrics: &Arc<Metrics>) -> Self {
+        metrics.in_flight.fetch_add(1, Relaxed);
+        Self(metrics.clone())
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Middleware: counts each API request and the time spent answering it.
 pub async fn track(metrics: Arc<Metrics>, request: Request, next: Next) -> Response {
     if !counted(request.uri().path()) {
         return next.run(request).await;
     }
     let start = Instant::now();
-    metrics.in_flight.fetch_add(1, Relaxed);
+    let in_flight = InFlight::start(&metrics);
     let response = next.run(request).await;
-    metrics.in_flight.fetch_sub(1, Relaxed);
+    drop(in_flight);
     metrics.total.fetch_add(1, Relaxed);
     metrics.busy_micros.fetch_add(start.elapsed().as_micros() as u64, Relaxed);
     if response.status().is_client_error() {
@@ -189,5 +207,22 @@ mod tests {
         assert!(!counted("/api/v1/docs"));
         assert!(!counted("/api/v1/openapi.json"));
         assert!(!counted("/ui/index.html"));
+    }
+    #[test]
+    fn a_request_dropped_before_its_answer_is_no_longer_in_flight() {
+        let metrics = Arc::new(Metrics::default());
+        let abandoned = {
+            let metrics = metrics.clone();
+            async move {
+                let _in_flight = InFlight::start(&metrics);
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut abandoned = Box::pin(abandoned);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(abandoned.as_mut(), &mut context).is_pending());
+        assert_eq!(metrics.snapshot().in_flight, 1);
+        drop(abandoned);
+        assert_eq!(metrics.snapshot().in_flight, 0);
     }
 }

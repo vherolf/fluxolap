@@ -27,6 +27,7 @@ pub fn map_database_error(e: DomainError) -> FluxolapError {
         DomainError::UnsupportedType(t) => FluxolapError::invalid_database_type(t),
         DomainError::Cycle => unreachable!("DatabaseTable has no hierarchy, cannot cycle"),
         DomainError::NoDimensions => unreachable!("databases don't have dimensions, cubes do"),
+        DomainError::DuplicateDimension => unreachable!("only CubeTable::create can fail this way"),
         DomainError::InvalidCoordinates => unreachable!("databases don't have cell coordinates, cubes do"),
         DomainError::DuplicateWireId(_) => unreachable!("only Dimension::create_element_with_wire_id (elements) can fail this way"),
     }
@@ -40,6 +41,7 @@ pub fn map_dimension_error(e: DomainError) -> FluxolapError {
         DomainError::UnsupportedType(t) => FluxolapError::invalid_dimension_type(t),
         DomainError::Cycle => unreachable!("DimensionTable has no hierarchy, cannot cycle"),
         DomainError::NoDimensions => unreachable!("a dimension doesn't itself have dimensions, cubes do"),
+        DomainError::DuplicateDimension => unreachable!("only CubeTable::create can fail this way"),
         DomainError::InvalidCoordinates => unreachable!("dimensions don't have cell coordinates, cubes do"),
         DomainError::DuplicateWireId(_) => unreachable!("only Dimension::create_element_with_wire_id (elements) can fail this way"),
     }
@@ -53,6 +55,7 @@ pub fn map_element_error(e: DomainError) -> FluxolapError {
         DomainError::UnsupportedType(t) => FluxolapError::invalid_element_type(t),
         DomainError::Cycle => FluxolapError::element_circular_reference(),
         DomainError::NoDimensions => unreachable!("elements don't have dimensions, cubes do"),
+        DomainError::DuplicateDimension => unreachable!("only CubeTable::create can fail this way"),
         DomainError::InvalidCoordinates => unreachable!("elements don't have cell coordinates, cubes do"),
         // Only reachable through the embedded FFI (explicit-id element creation); there's no dedicated error code for it, so it surfaces
         // as an invalid-element error carrying the explanation.
@@ -67,6 +70,9 @@ pub fn map_cube_error(e: DomainError) -> FluxolapError {
         DomainError::DuplicateName(name) => FluxolapError::cube_name_in_use(&name),
         DomainError::UnsupportedType(t) => FluxolapError::invalid_cube_type(t),
         DomainError::NoDimensions => FluxolapError::cube_empty("cube must have at least one dimension"),
+        DomainError::DuplicateDimension => {
+            FluxolapError::new(fluxolap_error::ErrorCode::ILLEGAL_PARAMETER_VALUE, "illegal parameter value", "a cube can have each dimension only once")
+        }
         DomainError::Cycle => unreachable!("CubeTable has no hierarchy, cannot cycle"),
         DomainError::InvalidCoordinates => unreachable!("CubeTable::create/destroy never validates cell coordinates"),
         DomainError::DuplicateWireId(_) => unreachable!("only Dimension::create_element_with_wire_id (elements) can fail this way"),

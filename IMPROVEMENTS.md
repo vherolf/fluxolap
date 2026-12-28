@@ -4,35 +4,37 @@ Suggested improvements we maybe decide about later
 
 fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sweep of the server crates, and the top items were re-checked against the code. Nothing was built or run, and fluxoterm, fluxoscope and the LibreOffice client were only skimmed. What has been fixed since is under **Done** at the end.
 
-## Verified findings (code re-read)
+## Open (checked against the code on 2026-12-28)
 
-1. **`in_flight` metric leak** (`crates/fluxolap-api/src/handlers/stats.rs`, around line 55): if the client disconnects, the future is dropped before `fetch_sub`, so the counter drifts up forever. A drop guard would fix it.
+- **Import validation**: `POST /databases/import` checks no structure after deserializing, and a hierarchy cycle in a crafted file recurses until the process dies. The request body is limited (512 MB), the decompressed size is not. There is no authentication; CORS is off unless configured.
+- **Unbounded recursion** in `level()` and `expand_to_base()`: deep chains can overflow the stack, nested diamonds are exponential. Cycles can't be made through the API, only imported.
+- **No `spawn_blocking`** for import, database export, cell reads and writes and element writes: they run on tokio workers. Saves and the streamed cell export already use it.
+- **Undo log of an area lock** grows without bound until the lock is committed or rolled back.
+- **`with_dimension_copy`** clones the whole dimension on every element write.
+- **System and attribute cubes** can be deleted through the generic endpoints (and then their dimensions).
+- **Dockerfile**: floating `rust:1-slim`, unchecked trunk download, runs as root, no `.dockerignore`, no HEALTHCHECK.
 
-## Reported by the exploration pass (not re-verified)
+## Suggested order
 
-- No `spawn_blocking`: zstd, bincode, rayon scans and whole-dimension clones run on tokio workers.
-- The import endpoint takes unbounded bincode with no structural validation (OOM or panic from a crafted file). With no auth and CORS `*`, this is a remote DoS.
-- Unbounded recursion in `level()` and `expand_to_base()` (stack overflow on deep chains, exponential on diamonds).
-- Lock creation has a check-then-create race. The undo log of an area lock grows without bound until the lock is committed or rolled back (a whole-cube lock no longer keeps one, see Done).
-- `sum_consolidated` allocates O(blocks x cells) per query, and `with_dimension_copy` clones the whole dimension on every element edit.
-- Cube creation does not reject duplicate or foreign dimension ids. System and attribute cubes and dimensions can be deleted through the generic endpoints.
-- Dockerfile: floating `rust:1-slim`, unchecked trunk download, runs as root, no `.dockerignore`, no HEALTHCHECK.
-- `main.rs`: a bad `FLUXOLAP_PORT` silently falls back to 7777, and a registry load error starts empty and later overwrites the data. Its one lock acquisition still uses `.expect` (see lock poisoning under Done).
-- CI only runs on release tags, so the roughly 215 tests never run on push or PR.
-
-## Suggested order if fixes are wanted
-
-1. **CI**: add a push/PR workflow running `cargo test --workspace` and clippy.
-2. **Metrics**: replace the `in_flight` counter with a drop guard.
-3. **Import hardening**: size limits and structural validation after deserialize.
-4. **Robustness (larger)**: use `spawn_blocking` for heavy work, and make `level` and `expand_to_base` iterative.
-5. **Dockerfile**: pin versions, add a non-root user and `.dockerignore`.
+1. **Import hardening**: a limit for the decompressed size and structural validation after deserialize.
+2. **Hierarchy walks**: make `level` and `expand_to_base` iterative.
+3. **Dockerfile**: pin versions, add a non-root user and `.dockerignore`.
+4. **Later**: `spawn_blocking` for the remaining heavy work, the dimension clone, a limit for the undo log.
 
 ## Verification once fixes are made
 
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ## Done
+
+Fixed on 2026-12-28, each with a test unless noted:
+
+- **Large consolidated reads** (`sum_consolidated`): a scan of the cold tier made one accumulator per block of 128 rows, for an area read an array as large as the request. `ColdRun::par_fold` now keeps one per run of blocks a worker gets, as the hot tier did. 3 million cells, 20 threads: 200,000 requested totals 831 -> about 180 ms, 800,000 4.0 -> 0.9 s, up to 1,000 unchanged. Measure with `cargo run --release -p xtask -- readbench`.
+- **`in_flight` metric leak**: counted down by a drop guard, so a client that disconnects no longer leaves its request counted. Test: `stats::tests::a_request_dropped_before_its_answer_is_no_longer_in_flight`.
+- **Lock creation race**: `Storage::create_lock` checks for an overlap itself, under the partition lock it creates the lock with, and answers `Err(LockOverlap)`; callers no longer check first. Test: `concurrent_overlapping_locks_are_granted_once`.
+- **Duplicate dimensions of a cube** are refused (`DomainError::DuplicateDimension`, 422). Dimensions of another database already were. Tests: `cube::tests::rejects_a_dimension_given_twice`, `api.rs`.
+- **Server start**: an invalid `FLUXOLAP_PORT` or an unusable data directory stops the server with an error. Before, it listened on 7777, or ran without persistence and still logged "saved state" at the end. A failed save at shutdown exits with status 1. (A registry that can't be read is rebuilt from the database files since an earlier fix.) Test for the port; the data directory was tried by hand.
+- **CI**: `.github/workflows/ci.yml` runs the tests and clippy on pushes to master and on pull requests; releases ran clippy only.
 
 Fixed on 2026-10-29, each with regression tests (`cargo test --workspace` and the clippy gate pass):
 

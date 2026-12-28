@@ -256,6 +256,16 @@ async fn deleting_an_element_clears_its_cells_and_dimensions_in_use_are_protecte
 }
 
 #[tokio::test]
+async fn a_cube_with_a_dimension_given_twice_is_refused() {
+    let api = Api::spawn().await;
+    api.fixture().await;
+    let r = api.post("/databases/0/cubes", json!({"name": "Twice", "dimensions": ["Region", "Month", "Region"]})).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(problem(r).await["detail"].as_str().unwrap().contains("only once"));
+    assert_eq!(api.get("/databases/0/cubes?name=Twice").await.json::<Value>().await.unwrap()["total"], 0);
+}
+
+#[tokio::test]
 async fn locks_journal_writes_for_rollback() {
     let api = Api::spawn().await;
     let (_, cube) = api.fixture().await;

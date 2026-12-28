@@ -57,6 +57,9 @@ impl CubeTable {
         if dimensions.is_empty() {
             return Err(DomainError::NoDimensions);
         }
+        if dimensions.iter().enumerate().any(|(i, d)| dimensions[..i].contains(d)) {
+            return Err(DomainError::DuplicateDimension);
+        }
         if cube_type != CUBE_TYPE_NORMAL && cube_type != CUBE_TYPE_USER_INFO && cube_type != CUBE_TYPE_SYSTEM && cube_type != CUBE_TYPE_ATTRIBUTE {
             return Err(DomainError::UnsupportedType(cube_type));
         }
@@ -172,6 +175,15 @@ mod tests {
         let db = fake_database_id();
         let mut t = CubeTable::new();
         assert!(matches!(t.create(db, "a", vec![], CUBE_TYPE_NORMAL), Err(DomainError::NoDimensions)));
+    }
+
+    #[test]
+    fn rejects_a_dimension_given_twice() {
+        let db = fake_database_id();
+        let [d0, d1] = fake_dimension_ids();
+        let mut t = CubeTable::new();
+        assert!(matches!(t.create(db, "a", vec![d0, d1, d0], CUBE_TYPE_NORMAL), Err(DomainError::DuplicateDimension)));
+        assert!(t.create(db, "a", vec![d0, d1], CUBE_TYPE_NORMAL).is_ok());
     }
 
     #[test]

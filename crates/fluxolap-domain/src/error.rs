@@ -16,6 +16,8 @@ pub enum DomainError {
     Cycle,
     /// A cube was created with an empty dimension list.
     NoDimensions,
+    /// A cube was created with the same dimension more than once.
+    DuplicateDimension,
     /// A cell path's length doesn't match the cube's dimensionality,
     /// or one of its element ids doesn't belong to the corresponding
     /// dimension.

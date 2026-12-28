@@ -1,10 +1,16 @@
 use fluxolap_engine::AppState;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 /// Port defaults to 7777, the port OLAP clients traditionally expect.
-/// Override with `FLUXOLAP_PORT`.
-fn listen_port() -> u16 {
-    std::env::var("FLUXOLAP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7777)
+/// Override with `FLUXOLAP_PORT` (`value`; unset or blank is the default).
+/// Anything that isn't a port is an error, not the default: the server
+/// would otherwise listen where nobody looks for it.
+fn listen_port(value: Option<&str>) -> Result<u16, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(7777),
+        Some(v) => v.parse().map_err(|_| format!("FLUXOLAP_PORT is not a port number: {v:?}")),
+    }
 }
 
 /// The address to listen on: every interface (`0.0.0.0`) unless
@@ -131,15 +137,22 @@ async fn shutdown_signal(state: AppState) {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
 
+    let port = match listen_port(std::env::var_os("FLUXOLAP_PORT").map(|v| v.to_string_lossy().into_owned()).as_deref()) {
+        Ok(port) => port,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let data_dir = data_dir_path();
 
     let state = match &data_dir {
         Some(dir) => match AppState::load_from_dir(dir) {
             Ok(state) => {
-                let databases = state.databases.read().expect("databases lock poisoned");
+                let databases = state.databases.read().unwrap_or_else(|e| e.into_inner());
                 let ids: Vec<_> = databases.list_ids().collect();
                 let count = ids.len();
                 for id in ids {
@@ -152,15 +165,18 @@ async fn main() {
                 state
             }
             Err(e) => {
-                tracing::error!("failed to load registry from {}: {e} -- starting fresh", dir.display());
-                AppState::new()
+                // Not an empty server instead: it would have no data directory, so every
+                // write would be lost at the next stop. (An unreadable registry doesn't
+                // end up here, it is rebuilt from the database files.)
+                tracing::error!("can't use the data directory {}: {e}", dir.display());
+                return ExitCode::FAILURE;
             }
         },
         None => AppState::new(),
     };
     import_examples(&state);
 
-    let (host, port) = (listen_host(), listen_port());
+    let host = listen_host();
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .unwrap_or_else(|e| panic!("failed to bind {host}:{port}: {e}"));
@@ -184,7 +200,25 @@ async fn main() {
     if data_dir.is_some() {
         match state.save_all() {
             Ok(()) => tracing::info!("saved state"),
-            Err(e) => tracing::error!("failed to save state: {e}"),
+            Err(e) => {
+                tracing::error!("failed to save state: {e}");
+                return ExitCode::FAILURE;
+            }
         }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listen_port;
+
+    #[test]
+    fn a_port_that_is_none_is_an_error_not_the_default() {
+        assert_eq!(listen_port(None), Ok(7777));
+        assert_eq!(listen_port(Some("")), Ok(7777));
+        assert_eq!(listen_port(Some(" 8080 ")), Ok(8080));
+        assert!(listen_port(Some("80a")).is_err());
+        assert!(listen_port(Some("70000")).is_err());
     }
 }

@@ -301,7 +301,7 @@ This builds every crate in the workspace, including the `fluxolap` binary (`crat
 cargo run --release -p fluxolap-server
 ```
 
-Listens on `0.0.0.0:7777`; override with `FLUXOLAP_HOST` (e.g. `127.0.0.1`: only programs on the same machine) and `FLUXOLAP_PORT`. There is no authentication: whoever reaches the port can read and change every database. Writes stay in memory until `POST /api/v1/save` (or `.../databases/{db}/save`), an unload or a clean shutdown. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
+Listens on `0.0.0.0:7777`; override with `FLUXOLAP_HOST` (e.g. `127.0.0.1`: only programs on the same machine) and `FLUXOLAP_PORT` (a value that isn't a port number stops the server with an error). There is no authentication: whoever reaches the port can read and change every database. Writes stay in memory until `POST /api/v1/save` (or `.../databases/{db}/save`), an unload or a clean shutdown. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
 
 ### Security
 
@@ -312,7 +312,7 @@ fluxolap has **no authentication**: anyone who can reach its port can read, chan
 
 ### Persistence
 
-By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
+By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. If the directory can't be used, the server doesn't start. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
 
 ```bash
 FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
@@ -439,6 +439,7 @@ cargo test                                    # unit, property, engine and REST 
 ```bash
 cargo run --release -p xtask -- membench [cells dims]    # fluxolap-storage bytes/cell
 cargo run --release -p xtask -- writebench [cells dims]  # per-cell write classification cost
+cargo run --release -p xtask -- readbench [cells]        # consolidated reads, by request size
 cargo run --release -p xtask -- examples [out_dir]       # build the example databases (default target/examples)
 ```
 

@@ -595,8 +595,12 @@ impl ColdRun {
 
     /// Streams every row through `fold` without materializing the cube:
     /// each restart-delimited block is decoded independently in parallel
-    /// into one reusable path buffer (no per-row allocation), folded into a
-    /// per-block accumulator, and the accumulators combined with `reduce`.
+    /// into one reusable path buffer (no per-row allocation) and folded into
+    /// an accumulator that a worker keeps for the whole run of blocks it is
+    /// given; the accumulators are combined with `reduce`. Not one
+    /// accumulator per block: an area read's is an array as large as the
+    /// request, and allocating and merging that every `RESTART_INTERVAL`
+    /// rows cost more than decoding them.
     /// The counterpart of `iter_parallel` for callers that aggregate -- a
     /// view/area read touches every stored cell but keeps only a handful of
     /// results, so building a `Vec` of every cell (the old `iter_cube` +
@@ -618,9 +622,8 @@ impl ColdRun {
         let blocks: Vec<usize> = self.relevant_blocks(prefix).into_iter().flatten().collect();
         blocks
             .into_par_iter()
-            .map(|ri| {
+            .fold(identity, |mut acc, ri| {
                 let end_row = self.restarts.get(ri + 1).map(|r| r.row).unwrap_or(self.len);
-                let mut acc = identity();
                 let mut cursor = Cursor::new(self);
                 cursor.position_at_restart(ri);
                 let mut path = vec![ElementId::default(); self.n_dims];

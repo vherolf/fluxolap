@@ -103,6 +103,10 @@ impl CellValue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockNotFound;
 
+/// The lock asked for overlaps an existing one on this cube (`create_lock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockOverlap;
+
 /// A pessimistic lock over a cube area, with an undo log for rollback.
 /// fluxolap has no authentication at all (a permanent decision, see
 /// PLAN.md's non-goals), so there is no "wrong user tried to touch a
@@ -1254,18 +1258,21 @@ impl Storage {
         }
     }
 
-    /// Creates a new lock after checking it doesn't overlap any existing
-    /// lock on this cube (`ERROR_CUBE_WRONG_LOCK` if it does -- checked
-    /// by the caller via `areas_overlap` before calling this, since the
-    /// error needs to carry `fluxolap-error` types this crate doesn't depend
-    /// on). Returns the new lock's wire id.
-    pub fn create_lock(&self, cube: CubeId, whole: bool, raw_area: Vec<Vec<ElementId>>, overlap_leaves: Vec<HashSet<ElementId>>) -> u32 {
+    /// Creates a new lock and returns its wire id, or `Err(LockOverlap)`
+    /// if it overlaps an existing lock on this cube (caller maps to
+    /// `ERROR_CUBE_WRONG_LOCK`). Checked here, under the same partition
+    /// lock as the creation: a check by the caller beforehand would let
+    /// two overlapping requests both pass it.
+    pub fn create_lock(&self, cube: CubeId, whole: bool, raw_area: Vec<Vec<ElementId>>, overlap_leaves: Vec<HashSet<ElementId>>) -> Result<u32, LockOverlap> {
         let partition_arc = self.partition_or_create(cube);
         let mut partition = partition_arc.write().unwrap_or_else(unpoison);
+        if partition.locks.iter().any(|l| areas_overlap(l.whole, &l.overlap_leaves, whole, &overlap_leaves)) {
+            return Err(LockOverlap);
+        }
         let wire_id = partition.next_lock_wire_id;
         partition.next_lock_wire_id += 1;
         partition.locks.push(CubeLock { wire_id, whole, raw_area, overlap_leaves, undo_log: Vec::new() });
-        wire_id
+        Ok(wire_id)
     }
 
     pub fn find_lock(&self, cube: CubeId, lock_wire_id: u32) -> Option<CubeLock> {
@@ -1586,7 +1593,7 @@ mod tests {
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
         let mut overlap = std::collections::HashSet::new();
         overlap.insert(e0);
-        let lock_id = storage.create_lock(cube, false, vec![vec![e0]], vec![overlap]);
+        let lock_id = storage.create_lock(cube, false, vec![vec![e0]], vec![overlap]).unwrap();
         storage.add_and_record(cube, vec![e0], 5.0);
         assert_eq!(storage.get(cube, &[e0]), Some(CellValue::Numeric(15.0)));
         storage.rollback_lock(cube, lock_id, None).unwrap();
@@ -1647,7 +1654,7 @@ mod tests {
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
         storage.set(cube, vec![e0], CellValue::Numeric(7.0));
-        storage.create_lock(cube, false, vec![vec![e0]], vec![[e0].into_iter().collect()]);
+        storage.create_lock(cube, false, vec![vec![e0]], vec![[e0].into_iter().collect()]).unwrap();
 
         let snapshot = storage.snapshot();
         let restored = Storage::from_snapshot(snapshot);
@@ -1733,8 +1740,8 @@ mod tests {
         let [e0, e1] = fake_ids::<ElementId, 2>();
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
 
-        let covering = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
-        let non_covering = storage.create_lock(cube, false, vec![vec![e1]], vec![set_of(&[e1])]);
+        let covering = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
+        let non_covering = storage.create_lock(cube, false, vec![vec![e1]], vec![set_of(&[e1])]).unwrap();
 
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(20.0));
 
@@ -1773,7 +1780,7 @@ mod tests {
         storage.set(cube, vec![a0, b1], CellValue::String("s".into()));
         storage.set(cube, vec![a1, b1], CellValue::Numeric(4.0));
         // an area lock over every cell (a whole-cube lock journals nothing: it can't be rolled back)
-        let lock = storage.create_lock(cube, false, vec![vec![a0, a1], vec![b0, b1]], vec![set_of(&[a0, a1]), set_of(&[b0, b1])]);
+        let lock = storage.create_lock(cube, false, vec![vec![a0, a1], vec![b0, b1]], vec![set_of(&[a0, a1]), set_of(&[b0, b1])]).unwrap();
 
         // Dimension 0 restricted to a0, dimension 1 unrestricted.
         let removed = storage.clear_area(cube, &[Some(set_of(&[a0])), None]);
@@ -1817,7 +1824,7 @@ mod tests {
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
-        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
 
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(20.0));
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(30.0));
@@ -1833,7 +1840,7 @@ mod tests {
         let storage = Storage::new();
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
-        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
 
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(5.0));
         storage.rollback_lock(cube, lock, None).unwrap();
@@ -1847,7 +1854,7 @@ mod tests {
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
-        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
 
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(20.0)); // step 1
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(30.0)); // step 2
@@ -1864,7 +1871,7 @@ mod tests {
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
-        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(20.0));
 
         storage.commit_lock(cube, lock).unwrap();
@@ -1873,25 +1880,56 @@ mod tests {
     }
 
     /// A whole-cube lock can't be rolled back, so it journals nothing, through
-    /// every write path; an area lock next to it still does.
+    /// every write path; an area lock (on another cube: the two always overlap) still does.
     #[test]
     fn a_whole_cube_lock_keeps_no_undo_log_and_an_area_lock_still_does() {
         let storage = Storage::new();
-        let [cube] = fake_ids::<CubeId, 1>();
+        let [cube, other] = fake_ids::<CubeId, 2>();
         let [e0, e1] = fake_ids::<ElementId, 2>();
-        let whole = storage.create_lock(cube, true, vec![], vec![]);
+        let whole = storage.create_lock(cube, true, vec![], vec![]).unwrap();
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(1.0));
         storage.record_and_set_many(cube, vec![(vec![e1], CellValue::Numeric(2.0))]);
         storage.add_and_record(cube, vec![e0], 5.0);
         storage.clear_area(cube, &[Some(set_of(&[e1]))]);
         assert!(storage.find_lock(cube, whole).unwrap().undo_log.is_empty());
 
-        let area = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let area = storage.create_lock(other, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
+        storage.record_and_set(other, vec![e0], CellValue::Numeric(9.0));
         storage.record_and_set(cube, vec![e0], CellValue::Numeric(9.0));
-        assert_eq!(storage.find_lock(cube, area).unwrap().undo_log.len(), 1);
+        assert_eq!(storage.find_lock(other, area).unwrap().undo_log.len(), 1);
         assert!(storage.find_lock(cube, whole).unwrap().undo_log.is_empty());
         storage.commit_lock(cube, whole).unwrap();
         assert_eq!(storage.get(cube, &[e0]), Some(CellValue::Numeric(9.0)));
+    }
+
+    /// Of overlapping locks asked for at the same time exactly one is
+    /// granted: the check and the creation are one step.
+    #[test]
+    fn concurrent_overlapping_locks_are_granted_once() {
+        const THREADS: usize = 8;
+        let [e0] = fake_ids::<ElementId, 1>();
+        for _ in 0..200 {
+            let storage = Storage::new();
+            let [cube] = fake_ids::<CubeId, 1>();
+            let start = std::sync::Barrier::new(THREADS);
+            let granted = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|i| {
+                        let (storage, start) = (&storage, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            match i % 2 {
+                                0 => storage.create_lock(cube, true, vec![], vec![]).is_ok(),
+                                _ => storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).is_ok(),
+                            }
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).filter(|&ok| ok).count()
+            });
+            assert_eq!(granted, 1);
+            assert_eq!(storage.locks_for(cube).len(), 1);
+        }
     }
 
     #[test]
@@ -1907,7 +1945,7 @@ mod tests {
         let storage = Storage::new();
         let [cube] = fake_ids::<CubeId, 1>();
         let [e0] = fake_ids::<ElementId, 1>();
-        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let lock = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
         storage.cube_destroyed(cube);
         assert!(storage.find_lock(cube, lock).is_none());
     }
@@ -2201,8 +2239,8 @@ mod tests {
         storage.set(cube, vec![e1], CellValue::Numeric(2.0));
         storage.set(cube, vec![e2], CellValue::Numeric(3.0));
 
-        let lock_on_e0 = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
-        let lock_on_e2 = storage.create_lock(cube, false, vec![vec![e2]], vec![set_of(&[e2])]);
+        let lock_on_e0 = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]).unwrap();
+        let lock_on_e2 = storage.create_lock(cube, false, vec![vec![e2]], vec![set_of(&[e2])]).unwrap();
 
         // Delete e1 (unrelated to either lock) -- triggers a swap_remove
         // that moves e2's row into e1's old slot.
@@ -2352,21 +2390,22 @@ mod tests {
     fn record_and_set_many_journals_into_covering_locks_like_record_and_set() {
         let storage = Storage::new();
         let [cube] = fake_ids::<CubeId, 1>();
-        let [e0, e1] = fake_ids::<ElementId, 2>();
+        let [e0, e1, e2] = fake_ids::<ElementId, 3>();
         storage.set(cube, vec![e0], CellValue::Numeric(10.0));
         storage.set(cube, vec![e1], CellValue::Numeric(20.0));
 
-        let covering_both = storage.create_lock(cube, false, vec![vec![e0, e1]], vec![set_of(&[e0, e1])]);
-        let covering_e0_only = storage.create_lock(cube, false, vec![vec![e0]], vec![set_of(&[e0])]);
+        let covering_both = storage.create_lock(cube, false, vec![vec![e0, e1]], vec![set_of(&[e0, e1])]).unwrap();
+        let covering_e2_only = storage.create_lock(cube, false, vec![vec![e2]], vec![set_of(&[e2])]).unwrap();
 
-        storage.record_and_set_many(cube, vec![(vec![e0], CellValue::Numeric(11.0)), (vec![e1], CellValue::Numeric(21.0))]);
+        storage.record_and_set_many(cube, vec![(vec![e0], CellValue::Numeric(11.0)), (vec![e1], CellValue::Numeric(21.0)), (vec![e2], CellValue::Numeric(31.0))]);
 
         assert_eq!(storage.find_lock(cube, covering_both).unwrap().undo_log.len(), 2);
-        assert_eq!(storage.find_lock(cube, covering_e0_only).unwrap().undo_log.len(), 1);
+        assert_eq!(storage.find_lock(cube, covering_e2_only).unwrap().undo_log.len(), 1);
 
         storage.rollback_lock(cube, covering_both, None).unwrap();
         assert_eq!(storage.get(cube, &[e0]), Some(CellValue::Numeric(10.0)));
         assert_eq!(storage.get(cube, &[e1]), Some(CellValue::Numeric(20.0)));
+        assert_eq!(storage.get(cube, &[e2]), Some(CellValue::Numeric(31.0)));
     }
 
     /// The correctness property batching adds beyond raw speed: with

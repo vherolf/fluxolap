@@ -10,7 +10,6 @@ use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use fluxolap_engine::{ops, AppState};
-use fluxolap_storage::areas_overlap;
 use fluxolap_error::FluxolapError;
 
 /// Lists the cube's locks.
@@ -50,10 +49,7 @@ pub async fn create(State(state): State<AppState>, Path((db_wire, cube_wire)): P
             (false, per_dim, leaves)
         }
     };
-    if db.loaded.storage.locks_for(id).iter().any(|l| areas_overlap(l.whole, &l.overlap_leaves, whole, &leaves)) {
-        return Err(FluxolapError::cube_wrong_lock().into());
-    }
-    let lock_id = db.loaded.storage.create_lock(id, whole, raw_area, leaves);
+    let lock_id = db.loaded.storage.create_lock(id, whole, raw_area, leaves).map_err(|_| FluxolapError::cube_wrong_lock())?;
     let dto = LockDto::new(&dimensions, cube, &db.loaded.storage.find_lock(id, lock_id).expect("just created"));
     db.loaded.mark_dirty();
     let location = format!("{PREFIX}/databases/{db_wire}/cubes/{cube_wire}/locks/{lock_id}");
