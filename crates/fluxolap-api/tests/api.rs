@@ -256,6 +256,61 @@ async fn deleting_an_element_clears_its_cells_and_dimensions_in_use_are_protecte
 }
 
 #[tokio::test]
+async fn what_the_engine_provisions_is_not_deleted_or_renamed_on_its_own() {
+    let api = Api::spawn().await;
+    let (region, cube) = api.fixture().await;
+    let id_of = |kind: &'static str, name: &'static str| {
+        let api = &api;
+        async move {
+            let list: Value = api.get(&format!("/databases/0/{kind}")).await.json().await.unwrap();
+            let id = list["items"].as_array().unwrap().iter().find(|i| i["name"] == name).unwrap_or_else(|| panic!("no {name}"))["id"].clone();
+            format!("/databases/0/{kind}/{id}")
+        }
+    };
+    let cubes = [id_of("cubes", "#_Region_").await, id_of("cubes", "#_#_DIMENSION__").await];
+    let dimensions = [id_of("dimensions", "#_DIMENSION_").await, id_of("dimensions", "#_Region_").await, id_of("dimensions", "#_#_DIMENSION__").await];
+    for (paths, delete, rename) in [(&cubes[..], "cube_undeletable", "cube_unrenamable"), (&dimensions[..], "dimension_undeletable", "dimension_unrenamable")] {
+        for path in paths {
+            let r = api.delete(path).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            assert_eq!(problem(r).await["code"], delete);
+            let r = api.patch(path, json!({"name": "Mine"})).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            assert_eq!(problem(r).await["code"], rename);
+            assert_eq!(api.get(path).await.status(), StatusCode::OK);
+        }
+    }
+
+    // A client's own cube and dimension of these types are not the engine's.
+    let own = api.post("/databases/0/dimensions", json!({"name": "Own", "type": "attribute"})).await.json::<Value>().await.unwrap()["id"].clone();
+    for cube_type in ["attribute", "system"] {
+        let r = api.post("/databases/0/cubes", json!({"name": "Own", "type": cube_type, "dimensions": ["Own", "Region"]})).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let id = r.json::<Value>().await.unwrap()["id"].clone();
+        assert_eq!(api.delete(&format!("/databases/0/cubes/{id}")).await.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(api.delete(&format!("/databases/0/dimensions/{own}")).await.status(), StatusCode::NO_CONTENT);
+
+    // With their dimension they are renamed and deleted.
+    assert_eq!(api.patch(&region, json!({"name": "Area"})).await.status(), StatusCode::OK);
+    assert_eq!(api.get(&cubes[0]).await.json::<Value>().await.unwrap()["name"], "#_Area_");
+    assert_eq!(api.delete(&cubes[0]).await.status(), StatusCode::CONFLICT);
+    assert_eq!(api.delete(&cube).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.delete(&region).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.get(&cubes[0]).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_cube_with_a_dimension_given_twice_is_refused() {
+    let api = Api::spawn().await;
+    api.fixture().await;
+    let r = api.post("/databases/0/cubes", json!({"name": "Twice", "dimensions": ["Region", "Month", "Region"]})).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(problem(r).await["detail"].as_str().unwrap().contains("only once"));
+    assert_eq!(api.get("/databases/0/cubes?name=Twice").await.json::<Value>().await.unwrap()["total"], 0);
+}
+
+#[tokio::test]
 async fn locks_journal_writes_for_rollback() {
     let api = Api::spawn().await;
     let (_, cube) = api.fixture().await;
@@ -283,7 +338,7 @@ async fn openapi_spec_describes_every_route() {
     let api = Api::spawn().await;
     let spec: Value = api.get("/openapi.json").await.json().await.unwrap();
     let paths = spec["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 26, "the docs routes aren't part of the API spec");
+    assert_eq!(paths.len(), 27, "the docs routes aren't part of the API spec");
     assert!(paths["/api/v1/databases/{db}/cubes/{cube}/cells/export"].as_object().unwrap().contains_key("post"), "the streamed export is described");
     let element_ops = paths["/api/v1/databases/{db}/dimensions/{dim}/elements"].as_object().unwrap();
     for method in ["get", "post", "put", "patch", "delete"] {
@@ -333,6 +388,12 @@ async fn a_database_exports_and_imports_as_a_file() {
     assert_eq!(problem(r).await["code"], "database_name_in_use");
 
     assert_eq!(api.delete("/databases/0").await.status(), StatusCode::NO_CONTENT);
+    // A damaged file is refused, and leaves no database behind.
+    let r = upload(file[..file.len() / 2].to_vec()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(problem(r).await["detail"].as_str().unwrap().contains("database file"));
+    assert_eq!(api.get("/databases").await.json::<Value>().await.unwrap()["total"], 0);
+
     let r = upload(file.to_vec()).await.unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
     let location = r.headers()["location"].to_str().unwrap().trim_start_matches("/api/v1").to_string();
@@ -631,4 +692,236 @@ async fn save_writes_the_changes_to_disk() {
     let reader = Api::spawn_state(fluxolap_engine::AppState::load_from_dir(&dir).unwrap()).await;
     assert_eq!(reader.get(&format!("{cube}/cells/South,Jan")).await.json::<Value>().await.unwrap()["value"], 5.0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The body of a request that has to succeed.
+async fn ok(r: Response) -> Value {
+    assert!(r.status().is_success(), "{} {}", r.status(), r.text().await.unwrap());
+    let text = r.text().await.unwrap();
+    if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap() }
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("fluxolap_api_{name}_{}", std::process::id()))
+}
+
+/// The sum of all numbers stored in a data directory's only database.
+fn stored_sum(state: &fluxolap_engine::AppState) -> f64 {
+    let databases = state.databases.read().unwrap();
+    let id = databases.list_ids().next().unwrap();
+    let loaded = state.resolve_loaded(&databases, id).unwrap();
+    let cubes = loaded.cubes.read().unwrap();
+    let number = |v: &fluxolap_storage::CellValue| if let fluxolap_storage::CellValue::Numeric(n) = v { *n } else { 0.0 };
+    cubes.iter().map(|(id, _)| loaded.storage.iter_cube(id).iter().map(|(_, v)| number(v)).sum::<f64>()).sum()
+}
+
+/// The dirty mark was set before the cells were added: a save in between took it, and no later save wrote the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn cells_added_during_a_save_are_in_the_next_one() {
+    let dir = temp_dir("add_during_save");
+    let state = fluxolap_engine::AppState::load_from_dir(&dir).unwrap();
+    let api = Api::spawn_state(state.clone()).await;
+    let (dim, cube) = api.fixture().await;
+    let items: Vec<Value> = (0..1000).map(|i| json!({"name": format!("e{i}")})).collect();
+    ok(api.post(&format!("{dim}/elements"), json!({"items": items})).await).await;
+    let cells: Vec<Value> = (0..100_000).map(|i| json!({"path": [3 + i % 1000, i % 2], "value": 1})).collect();
+    let (url, client, body) = (format!("{}{cube}/cells", api.base), api.client.clone(), json!({"mode": "add", "items": cells}));
+    let write = tokio::spawn(async move { client.put(url).json(&body).send().await.unwrap().status() });
+    while !write.is_finished() {
+        ok(api.send(reqwest::Method::POST, "/save", None).await).await;
+    }
+    assert_eq!(write.await.unwrap(), StatusCode::NO_CONTENT);
+    ok(api.send(reqwest::Method::POST, "/save", None).await).await;
+    assert_eq!(stored_sum(&state), 100_000.0);
+    assert_eq!(stored_sum(&fluxolap_engine::AppState::load_from_dir(&dir).unwrap()), 100_000.0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_rollback_does_not_bring_back_cells_of_deleted_elements() {
+    let api = Api::spawn().await;
+    let (dim, cube) = api.fixture().await;
+    let write = |value: i32| json!({"items": [{"path": ["North", "Jan"], "value": value}, {"path": ["South", "Jan"], "value": value}]});
+    ok(api.put(&format!("{cube}/cells"), write(5)).await).await;
+    ok(api.post(&format!("{cube}/locks"), json!({"area": [["Total"], ["Q1"]]})).await).await;
+    ok(api.put(&format!("{cube}/cells"), write(6)).await).await;
+    ok(api.delete(&format!("{dim}/elements/1")).await).await;
+    ok(api.send(reqwest::Method::POST, &format!("{cube}/locks/0/rollback"), None).await).await;
+    assert_eq!(ok(api.get(&cube).await).await["cell_count"], 1);
+    assert_eq!(ok(api.get(&format!("{cube}/cells")).await).await["items"], json!([{"path": [2, 0], "value": 5.0}]));
+
+    // The same when the dimension loses all its elements.
+    ok(api.post(&format!("{cube}/locks"), json!({"area": [["Total"], ["Q1"]]})).await).await;
+    ok(api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["South", "Jan"], "value": 9}]})).await).await;
+    ok(api.delete(&format!("{dim}/elements?all=true")).await).await;
+    ok(api.send(reqwest::Method::POST, &format!("{cube}/locks/1/rollback"), None).await).await;
+    assert_eq!(ok(api.get(&cube).await).await["cell_count"], 0);
+}
+
+#[tokio::test]
+async fn clearing_a_cube_under_an_area_lock_can_be_rolled_back() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    ok(api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["North", "Jan"], "value": 5}]})).await).await;
+    ok(api.post(&format!("{cube}/locks"), json!({"area": [["Total"], ["Q1"]]})).await).await;
+    ok(api.delete(&format!("{cube}/cells")).await).await;
+    assert_eq!(ok(api.get(&cube).await).await["cell_count"], 0);
+    assert_eq!(ok(api.get(&format!("{cube}/locks")).await).await["items"][0]["steps"], 1);
+    ok(api.send(reqwest::Method::POST, &format!("{cube}/locks/0/rollback"), None).await).await;
+    assert_eq!(ok(api.get(&format!("{cube}/cells")).await).await["items"], json!([{"path": [1, 0], "value": 5.0}]));
+}
+
+/// A name taken for the attribute cube used to leave the dimension created, or renamed, without it.
+#[tokio::test]
+async fn a_refused_dimension_create_or_rename_changes_nothing() {
+    let api = Api::spawn().await;
+    let (dim, _) = api.fixture().await;
+    for name in ["#_Product_", "#_Area_"] {
+        ok(api.post("/databases/0/cubes", json!({"name": name, "dimensions": ["Region"]})).await).await;
+    }
+    let before = ok(api.get("/databases/0/dimensions").await).await;
+    let r = api.post("/databases/0/dimensions", json!({"name": "Product"})).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(problem(r).await["code"], "cube_name_in_use");
+    assert_eq!(api.patch(&dim, json!({"name": "Area"})).await.status(), StatusCode::CONFLICT);
+    let r = api.patch(&dim, json!({"name": "Month"})).await;
+    assert_eq!(problem(r).await["code"], "dimension_name_in_use");
+    assert_eq!(ok(api.get("/databases/0/dimensions").await).await, before);
+    ok(api.patch(&dim, json!({"name": "Land"})).await).await;
+}
+
+#[tokio::test]
+async fn a_base_element_given_children_loses_its_cells_but_not_its_attributes() {
+    let api = Api::spawn().await;
+    let (dim, cube) = api.fixture().await;
+    let (attributes, attribute_cube) = region_attributes(&api).await;
+    ok(api.post(&format!("{attributes}/elements"), json!({"items": [{"name": "Label", "type": "string"}]})).await).await;
+    ok(api.put(&format!("{attribute_cube}/cells"), json!({"items": [{"path": ["Label", "North"], "value": "N"}]})).await).await;
+    let write = json!({"items": [{"path": ["North", "Jan"], "value": 5}, {"path": ["South", "Jan"], "value": 7}]});
+    ok(api.put(&format!("{cube}/cells"), write).await).await;
+
+    ok(api.post(&format!("{dim}/elements"), json!({"items": [{"name": "Oslo"}]})).await).await;
+    assert_eq!(ok(api.get(&cube).await).await["cell_count"], 2, "adding elements removes nothing");
+    ok(api.patch(&format!("{dim}/elements/1"), json!({"children": [{"element": "Oslo"}]})).await).await;
+    assert_eq!(ok(api.get(&format!("{cube}/cells")).await).await["items"], json!([{"path": [2, 0], "value": 7.0}]));
+    assert_eq!(ok(api.get(&attribute_cube).await).await["cell_count"], 1);
+}
+
+/// The attribute dimension and cube of `Region`, as URL paths.
+async fn region_attributes(api: &Api) -> (String, String) {
+    let dims = ok(api.get("/databases/0/dimensions?name=%23_Region_").await).await;
+    let cubes = ok(api.get("/databases/0/cubes?name=%23_Region_").await).await;
+    (format!("/databases/0/dimensions/{}", dims["items"][0]["id"]), format!("/databases/0/cubes/{}", cubes["items"][0]["id"]))
+}
+
+#[tokio::test]
+async fn attributes_of_consolidated_elements_are_read_with_consolidate_false() {
+    let api = Api::spawn().await;
+    api.fixture().await;
+    let (attributes, cube) = region_attributes(&api).await;
+    ok(api.post(&format!("{attributes}/elements"), json!({"items": [{"name": "Label", "type": "string"}]})).await).await;
+    let write = json!({"splash": false, "items": [{"path": ["Label", "Total"], "value": "All"}, {"path": ["Label", "North"], "value": "N"}]});
+    ok(api.put(&format!("{cube}/cells"), write).await).await;
+
+    let query = json!({"paths": [["Label", "Total"], ["Label", "North"], ["Label", "South"]], "consolidate": false});
+    let cells = ok(api.post(&format!("{cube}/cells/query"), query).await).await;
+    assert_eq!(cells["items"], json!([{"path": [0, 0], "value": "All"}, {"path": [0, 1], "value": "N"}, {"path": [0, 2], "value": null}]));
+    for (area, expected) in [(json!([[], ["Total"]]), "[0,0,\"All\"]\n{\"total\":1}\n"), (json!([["Label"], []]), "[0,0,\"All\"]\n[0,1,\"N\"]\n{\"total\":2}\n")] {
+        let lines = api.post(&format!("{cube}/cells/export"), json!({"area": area, "consolidate": false})).await.text().await.unwrap();
+        assert_eq!(lines, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_number_beyond_the_range_is_refused_and_nothing_is_written() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    let cells = format!("{cube}/cells");
+    ok(api.put(&cells, json!({"items": [{"path": ["North", "Jan"], "value": 1e308}]})).await).await;
+    let add = json!({"mode": "add", "items": [{"path": ["South", "Jan"], "value": 1}, {"path": ["North", "Feb"], "value": 0}, {"path": ["North", "Jan"], "value": 1e308}]});
+    let r = api.put(&cells, add).await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem(r).await["index"], 2);
+    // A splash whose factor would be infinite.
+    ok(api.put(&cells, json!({"items": [{"path": ["North", "Jan"], "value": 1e-300}]})).await).await;
+    assert_eq!(api.put(&cells, json!({"items": [{"path": ["Total", "Q1"], "value": 1e300}]})).await.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(ok(api.get(&cells).await).await["items"], json!([{"path": [1, 0], "value": 1e-300}]));
+}
+
+#[tokio::test]
+async fn a_renamed_database_keeps_its_name_when_the_registry_is_rebuilt() {
+    let dir = temp_dir("rename");
+    let api = Api::spawn_state(fluxolap_engine::AppState::load_from_dir(&dir).unwrap()).await;
+    api.fixture().await;
+    ok(api.send(reqwest::Method::POST, "/save", None).await).await;
+    assert_eq!(ok(api.patch("/databases/0", json!({"name": "Renamed"})).await).await["name"], "Renamed");
+    ok(api.send(reqwest::Method::POST, "/save", None).await).await;
+    std::fs::remove_file(dir.join("registry.bin.zst")).unwrap();
+    let state = fluxolap_engine::AppState::load_from_dir(&dir).unwrap();
+    assert!(state.databases.read().unwrap().find_by_name("Renamed").is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_page_of_another_site_can_not_import_or_save() {
+    let api = Api::spawn().await;
+    api.fixture().await;
+    let file = api.get("/databases/0/export").await.bytes().await.unwrap();
+    ok(api.delete("/databases/0").await).await;
+    let post = |path: &str| api.client.post(format!("{}{path}", api.base)).header("Origin", "http://evil.example");
+    let r = post("/databases/import").header("Content-Type", "text/plain").body(file).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(problem(r).await["code"], "origin_not_allowed");
+    assert_eq!(post("/save").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(ok(api.get("/databases").await).await["total"], 0);
+
+    let local = spawn_with(fluxolap_api::Options { hosts: fluxolap_api::Hosts::parse("", "127.0.0.1"), ..Default::default() }).await;
+    let r = Client::new().get(format!("{local}/api/v1/databases")).header("Host", "evil.example:7777").send().await.unwrap();
+    assert_eq!(problem(r).await["code"], "host_not_allowed");
+    assert_eq!(Client::new().get(format!("{local}/api/v1/databases")).send().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_cube_can_be_compacted() {
+    let api = Api::spawn().await;
+    let (_, cube) = api.fixture().await;
+    ok(api.put(&format!("{cube}/cells"), json!({"items": [{"path": ["North", "Jan"], "value": 5}, {"path": ["South", "Feb"], "value": 7}]})).await).await;
+    let cells = ok(api.get(&format!("{cube}/cells")).await).await;
+    assert_eq!(api.send(reqwest::Method::POST, &format!("{cube}/compact"), None).await.status(), StatusCode::NO_CONTENT);
+    let stats = ok(api.get("/stats").await).await;
+    let revenue = stats["databases"][0]["cubes"].as_array().unwrap().iter().find(|c| c["name"] == "Revenue").unwrap().clone();
+    assert_eq!((revenue["hot_cells"].clone(), revenue["cold_cells"].clone()), (json!(0), json!(2)));
+    assert_eq!(ok(api.get(&format!("{cube}/cells")).await).await, cells);
+    assert_eq!(api.send(reqwest::Method::POST, "/databases/0/cubes/99/compact", None).await.status(), StatusCode::NOT_FOUND);
+}
+
+/// Both answering threads would wait for the lock, and a request that needs none for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_that_wait_for_a_lock_do_not_keep_the_server_from_answering() {
+    let state = fluxolap_engine::AppState::new();
+    let api = Api::spawn_state(state.clone()).await;
+    let (dim, _) = api.fixture().await;
+    let loaded = state.loaded.read().unwrap().values().next().unwrap().clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = loaded.dimensions.write().unwrap();
+        locked.send(()).unwrap();
+        let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+    });
+    is_locked.recv().unwrap();
+    let waiting: Vec<_> = (0..8)
+        .map(|_| {
+            let (client, url) = (api.client.clone(), format!("{}{dim}", api.base));
+            tokio::spawn(async move { client.get(url).send().await.unwrap().status() })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), api.get("/openapi.json")).await;
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(answer.is_ok_and(|r| r.status() == StatusCode::OK));
+    for w in waiting {
+        assert_eq!(w.await.unwrap(), StatusCode::OK);
+    }
 }

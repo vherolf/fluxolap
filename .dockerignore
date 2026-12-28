@@ -1,0 +1,13 @@
+# What the image build doesn't need (Dockerfile: COPY . .). Above all the build output, gigabytes of it.
+/target
+**/dist
+/.git
+/.github
+/clients
+/docs
+/venv
+**/__pycache__
+/*.md
+/Dockerfile
+/.dockerignore
+/start.sh

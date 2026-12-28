@@ -57,6 +57,9 @@ impl CubeTable {
         if dimensions.is_empty() {
             return Err(DomainError::NoDimensions);
         }
+        if dimensions.iter().enumerate().any(|(i, d)| dimensions[..i].contains(d)) {
+            return Err(DomainError::DuplicateDimension);
+        }
         if cube_type != CUBE_TYPE_NORMAL && cube_type != CUBE_TYPE_USER_INFO && cube_type != CUBE_TYPE_SYSTEM && cube_type != CUBE_TYPE_ATTRIBUTE {
             return Err(DomainError::UnsupportedType(cube_type));
         }
@@ -120,6 +123,21 @@ impl CubeTable {
         self.cubes.iter().filter(move |(_, c)| c.database_id == database_id)
     }
 
+    /// Whether these cubes, read from a file with the given dimensions, have unique names and
+    /// ids and only dimensions that exist.
+    pub fn validate(&self, dimensions: &crate::dimension::DimensionTable) -> Result<(), String> {
+        let (mut wire_ids, mut names) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for cube in self.cubes.values() {
+            if cube.name.is_empty() || !names.insert(cube.name.as_str()) || !wire_ids.insert(cube.wire_id) || cube.wire_id >= self.next_wire_id {
+                return Err(format!("cube '{}' has an invalid or duplicate name or id", cube.name));
+            }
+            if cube.dimensions.is_empty() || cube.dimensions.iter().any(|&d| dimensions.get(d).is_none()) {
+                return Err(format!("cube '{}' has no dimensions or an unknown one", cube.name));
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrites every entry's `database_id` to `new_database_id`. See
     /// `DimensionTable::retarget_database_id`'s doc comment -- same
     /// reasoning, needed for the same import step.
@@ -172,6 +190,15 @@ mod tests {
         let db = fake_database_id();
         let mut t = CubeTable::new();
         assert!(matches!(t.create(db, "a", vec![], CUBE_TYPE_NORMAL), Err(DomainError::NoDimensions)));
+    }
+
+    #[test]
+    fn rejects_a_dimension_given_twice() {
+        let db = fake_database_id();
+        let [d0, d1] = fake_dimension_ids();
+        let mut t = CubeTable::new();
+        assert!(matches!(t.create(db, "a", vec![d0, d1, d0], CUBE_TYPE_NORMAL), Err(DomainError::DuplicateDimension)));
+        assert!(t.create(db, "a", vec![d0, d1], CUBE_TYPE_NORMAL).is_ok());
     }
 
     #[test]

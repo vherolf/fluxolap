@@ -31,6 +31,7 @@ pub(crate) struct HotTier {
     /// resolution; `Vec<()>` is zero-sized-type-optimized to effectively
     /// free, so this reuses all of `ColumnarRows`'s existing push/
     /// swap_remove machinery instead of a bespoke tombstone list.
+    #[serde(deserialize_with = "deserialize_tombstones")]
     tombstones: ColumnarRows<()>,
     /// `pub(crate)` (rather than fully private) only so `lib.rs`'s own
     /// white-box collision test (`a_multi_entry_index_bucket_disambiguates_
@@ -38,6 +39,24 @@ pub(crate) struct HotTier {
     /// directly -- no other code outside this module touches it.
     #[serde(skip)]
     pub(crate) index: HashMap<u64, SmallVec<[CellRef; 1]>>,
+}
+
+/// Reads what the derived `Serialize` writes for a `ColumnarRows<()>`: the columns, then the values,
+/// which are nothing but their number. Read as that number and compared with the columns: the derived
+/// code would loop as often as a damaged file says, up to 2^64 times, without reading a single byte.
+fn deserialize_tombstones<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<ColumnarRows<()>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename = "ColumnarRows")]
+    struct Rows {
+        dim_columns: Vec<Vec<ElementId>>,
+        values: u64,
+    }
+    let rows = <Rows as serde::Deserialize>::deserialize(deserializer)?;
+    let len = rows.dim_columns.first().map_or(0, Vec::len);
+    if rows.values != len as u64 {
+        return Err(serde::de::Error::custom("the number of deleted cells doesn't match their paths"));
+    }
+    Ok(ColumnarRows { dim_columns: rows.dim_columns, values: vec![(); len] })
 }
 
 impl HotTier {
@@ -215,6 +234,20 @@ impl HotTier {
     /// `#[serde(skip)]`'d and comes back empty via `Default`, unlike the
     /// other three tables which are real serialized data), via
     /// `Storage::from_snapshot`.
+    /// Whether these tables, read from a file, belong to a cube with `n_dims` dimensions and
+    /// hold each path once. Rebuilds the index, which finds a path held twice.
+    pub(crate) fn validate(&mut self, n_dims: usize) -> bool {
+        if !(self.numeric.is_regular(n_dims) && self.string.is_regular(n_dims) && self.tombstones.is_regular(n_dims)) {
+            return false;
+        }
+        self.rebuild_index();
+        self.index.values().filter(|bucket| bucket.len() > 1).all(|bucket| {
+            let mut paths: Vec<CellPath> = bucket.iter().map(|&r| self.path_of(r)).collect();
+            paths.sort_unstable();
+            paths.windows(2).all(|pair| pair[0] != pair[1])
+        })
+    }
+
     pub(crate) fn rebuild_index(&mut self) {
         let mut index = HashMap::with_capacity(self.total_len());
         for i in 0..self.numeric.len() {
@@ -317,31 +350,54 @@ impl HotTier {
         (entries, tombstoned)
     }
 
-    /// Every live entry, without `live_entries_and_shadowed`'s set of shadowed paths -- for a
-    /// partition with no cold tier there is nothing to shadow, and building that set (a
-    /// second hash-table copy of every path) was most of a scan's cost on a never-compacted cube.
+    /// Hands the live entries `rows` (numbered `0..live_len()`: the numeric ones, then the strings) to `f`, without
+    /// copying the tier: a cube below the compaction trigger is all hot, and a copy per read cost far more than the
+    /// read. Stops when `f` returns false, and then returns false.
+    pub(crate) fn visit_live<F: FnMut(&[ElementId], &CellValue) -> bool>(&self, rows: std::ops::Range<usize>, f: &mut F) -> bool {
+        let numeric = self.numeric.len();
+        let mut path = CellPath::new();
+        for i in rows {
+            path.clear();
+            let value = if i < numeric {
+                path.extend(self.numeric.dim_columns.iter().map(|col| col[i]));
+                CellValue::Numeric(self.numeric.values[i])
+            } else {
+                let i = i - numeric;
+                path.extend(self.string.dim_columns.iter().map(|col| col[i]));
+                CellValue::String(self.string.values[i].clone())
+            };
+            if !f(&path, &value) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether this tier has the last word on `path`: a newer value than the cold tier's, or its deletion.
+    pub(crate) fn shadows(&self, path: &[ElementId]) -> bool {
+        !self.index.is_empty() && self.index_get(path).is_some()
+    }
+
+    /// Drops every row, live or tombstone, whose path `keep` refuses.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[ElementId]) -> bool) {
+        self.numeric.retain(&keep);
+        self.string.retain(&keep);
+        self.tombstones.retain(&keep);
+        self.rebuild_index();
+    }
+
+    /// Every live entry, copied.
     pub(crate) fn live_entries(&self) -> Vec<(CellPath, CellValue)> {
-        let mut entries = Vec::with_capacity(self.numeric.len() + self.string.len());
-        for i in 0..self.numeric.len() {
-            entries.push((self.numeric.path_at(i), CellValue::Numeric(self.numeric.values[i])));
-        }
-        for i in 0..self.string.len() {
-            entries.push((self.string.path_at(i), CellValue::String(self.string.values[i].clone())));
-        }
+        let mut entries = Vec::with_capacity(self.live_len());
+        self.visit_live(0..self.live_len(), &mut |path, value| {
+            entries.push((CellPath::from_slice(path), value.clone()));
+            true
+        });
         entries
     }
 
-    /// Like `live_entries_and_tombstoned`, but the second element is the
-    /// full shadow set (every live path *and* every tombstoned path), for
-    /// `Storage::iter_cube`'s different use: a plain filter over cold's
-    /// already-separately-obtained iterator (`!shadowed.contains(p)`), not
-    /// a sorted merge that can detect a live collision by comparison the
-    /// way `compact` does. Kept as its own method (rather than the leaner
-    /// `live_entries_and_tombstoned` plus a cheap live-only extension)
-    /// since `iter_cube` doesn't sort hot's entries at all -- unlike
-    /// compaction, which is comparatively rare (gated by
-    /// `HOT_COMPACT_TRIGGER`), a full-database scan doesn't currently
-    /// justify paying sort's extra cost just to reuse the leaner method.
+    /// `live_entries` and every path that shadows a cold cell (live and tombstoned), copied: for
+    /// `Storage::open_view`, which reads on without the lock.
     pub(crate) fn live_entries_and_shadowed(&self) -> (Vec<(CellPath, CellValue)>, std::collections::HashSet<CellPath>) {
         let mut entries = Vec::with_capacity(self.numeric.len() + self.string.len());
         let mut shadowed = std::collections::HashSet::with_capacity(self.total_len());

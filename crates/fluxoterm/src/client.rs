@@ -116,7 +116,7 @@ impl Client {
 
     /// Reads an area: one list of element ids per cube dimension.
     pub async fn area(&self, db: u32, cube: u32, area: Vec<Vec<u32>>) -> Result<Vec<CellDto>> {
-        let query = CellQuery { paths: None, area: Some(area.into_iter().map(|ids| ids.into_iter().map(Ref::Id).collect()).collect()), skip_empty: false };
+        let query = CellQuery { paths: None, area: Some(area.into_iter().map(|ids| ids.into_iter().map(Ref::Id).collect()).collect()), skip_empty: false, consolidate: true };
         Ok(self.with_body::<_, CellList>(Method::POST, &format!("/databases/{db}/cubes/{cube}/cells/query"), &query).await?.items)
     }
 

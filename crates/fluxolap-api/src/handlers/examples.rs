@@ -5,11 +5,11 @@
 //! arbitrary path.
 
 use crate::dto::{DatabaseDto, ExampleDto, ExampleList};
-use crate::error::{ApiError, ApiResult, Path};
+use crate::error::{ApiError, ApiResult, Path, respond};
 use crate::PREFIX;
 use axum::extract::{Extension, State};
 use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::Response;
 use fluxolap_engine::AppState;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -47,13 +47,16 @@ fn scan(dirs: &[PathBuf]) -> Vec<(String, PathBuf, String, u64)> {
 
 /// Lists the example databases the server can import.
 #[utoipa::path(get, path = "/api/v1/examples", tag = "examples", responses((status = 200, body = ExampleList)))]
-pub async fn list(State(state): State<AppState>, Extension(dirs): Extension<ExampleDirs>) -> axum::Json<ExampleList> {
-    let files = scan(&dirs.0);
-    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
-    let names: HashSet<&str> = databases.list().map(|db| db.name.as_str()).collect();
-    let items: Vec<ExampleDto> = files.into_iter().map(|(file, _, name, size)| ExampleDto { loaded: names.contains(name.as_str()), file, name, size }).collect();
-    let total = items.len();
-    axum::Json(ExampleList { items, total })
+pub async fn list(State(state): State<AppState>, Extension(dirs): Extension<ExampleDirs>) -> ApiResult<Response> {
+    respond(move || {
+        let files = scan(&dirs.0);
+        let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let names: HashSet<&str> = databases.list().map(|db| db.name.as_str()).collect();
+        let items: Vec<ExampleDto> = files.into_iter().map(|(file, _, name, size)| ExampleDto { loaded: names.contains(name.as_str()), file, name, size }).collect();
+        let total = items.len();
+        Ok(axum::Json(ExampleList { items, total }))
+    })
+    .await
 }
 
 /// Imports an example database, like `POST /databases/import` with that
@@ -64,13 +67,16 @@ pub async fn list(State(state): State<AppState>, Extension(dirs): Extension<Exam
         (status = 404, body = crate::error::Problem, content_type = "application/problem+json", description = "No such example"),
         (status = 409, body = crate::error::Problem, content_type = "application/problem+json", description = "A database with the example's name exists"),
     ))]
-pub async fn import(State(state): State<AppState>, Extension(dirs): Extension<ExampleDirs>, Path(file): Path<String>) -> ApiResult<impl IntoResponse> {
-    let not_found = || ApiError::new(StatusCode::NOT_FOUND, "example_not_found", format!("no example database file '{file}'"));
-    let (_, path, _, _) = scan(&dirs.0).into_iter().find(|(f, ..)| *f == file).ok_or_else(not_found)?;
-    let bytes = std::fs::read(&path).map_err(|_| not_found())?;
-    let id = state.import_database_bytes(&bytes)?;
-    let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
-    let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
-    let location = format!("{PREFIX}/databases/{}", dto.id);
-    Ok((StatusCode::CREATED, [(header::LOCATION, location)], axum::Json(dto)))
+pub async fn import(State(state): State<AppState>, Extension(dirs): Extension<ExampleDirs>, Path(file): Path<String>) -> ApiResult<Response> {
+    respond(move || {
+        let not_found = || ApiError::new(StatusCode::NOT_FOUND, "example_not_found", format!("no example database file '{file}'"));
+        let (_, path, _, _) = scan(&dirs.0).into_iter().find(|(f, ..)| *f == file).ok_or_else(not_found)?;
+        let bytes = std::fs::read(&path).map_err(|_| not_found())?;
+        let id = state.import_database_bytes(&bytes)?;
+        let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
+        let location = format!("{PREFIX}/databases/{}", dto.id);
+        Ok((StatusCode::CREATED, [(header::LOCATION, location)], axum::Json(dto)))
+    })
+    .await
 }

@@ -82,7 +82,7 @@ impl Api {
     /// One element-id list per cube dimension, read as their cartesian
     /// product; `skip_empty` leaves out the cells without a value.
     pub async fn area(&self, db: u32, cube: u32, area: Vec<Vec<u32>>, skip_empty: bool) -> Result<Vec<CellDto>> {
-        let query = CellQuery { paths: None, area: Some(area.into_iter().map(|ids| ids.into_iter().map(Ref::Id).collect()).collect()), skip_empty };
+        let query = CellQuery { paths: None, area: Some(area.into_iter().map(|ids| ids.into_iter().map(Ref::Id).collect()).collect()), skip_empty, consolidate: true };
         let request = Request::post(&self.url(&format!("/databases/{db}/cubes/{cube}/cells/query"))).json(&query).map_err(|e| e.to_string())?;
         Ok(Self::read::<CellList>(request.send().await).await?.items)
     }

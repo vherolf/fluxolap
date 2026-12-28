@@ -1,10 +1,28 @@
 use fluxolap_engine::AppState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::future::IntoFuture;
+use std::process::ExitCode;
+use std::time::Duration;
 
 /// Port defaults to 7777, the port OLAP clients traditionally expect.
-/// Override with `FLUXOLAP_PORT`.
-fn listen_port() -> u16 {
-    std::env::var("FLUXOLAP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7777)
+/// Override with `FLUXOLAP_PORT` (`value`; unset or blank is the default).
+/// Anything that isn't a port is an error, not the default: the server
+/// would otherwise listen where nobody looks for it.
+fn listen_port(value: Option<&str>) -> Result<u16, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(7777),
+        Some(v) => v.parse().map_err(|_| format!("FLUXOLAP_PORT is not a port number: {v:?}")),
+    }
+}
+
+/// How long a stop waits for requests that are still being answered: `FLUXOLAP_SHUTDOWN_WAIT` seconds, by default
+/// 5. Then the databases are saved in any case: a client that stops reading its answer would hold the save up until
+/// the server is killed (`docker stop` does that after 10 seconds).
+fn shutdown_wait(value: Option<&str>) -> Result<Duration, String> {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(Duration::from_secs(5)),
+        Some(v) => v.parse().map(Duration::from_secs).map_err(|_| format!("FLUXOLAP_SHUTDOWN_WAIT is not a number of seconds: {v:?}")),
+    }
 }
 
 /// The address to listen on: every interface (`0.0.0.0`) unless
@@ -29,6 +47,15 @@ fn listen_host() -> String {
 /// loads every registered database eagerly at startup.
 fn data_dir_path() -> Option<PathBuf> {
     std::env::var_os("FLUXOLAP_DATA_DIR").map(PathBuf::from)
+}
+
+/// Whether files can be created in the data directory, by creating one. Asked
+/// at the start: the server can read a directory it can't write to, and would
+/// notice only when it saves, with the changes lost if that is at its stop.
+fn check_writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".write-test.{}", std::process::id()));
+    std::fs::File::create(&probe)?;
+    std::fs::remove_file(&probe)
 }
 
 /// The web app (fluxoscope) to serve at `/ui`: `FLUXOLAP_UI_DIR` if set
@@ -131,15 +158,35 @@ async fn shutdown_signal(state: AppState) {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt::init();
 
+    let port = match listen_port(std::env::var_os("FLUXOLAP_PORT").map(|v| v.to_string_lossy().into_owned()).as_deref()) {
+        Ok(port) => port,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let shutdown_wait = match shutdown_wait(std::env::var_os("FLUXOLAP_SHUTDOWN_WAIT").map(|v| v.to_string_lossy().into_owned()).as_deref()) {
+        Ok(wait) => wait,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let data_dir = data_dir_path();
 
+    if let Some(dir) = data_dir.as_deref().filter(|dir| dir.is_dir()) {
+        if let Err(e) = check_writable(dir) {
+            tracing::error!("can't write to the data directory {}: {e} -- it has to be writable for the user the server runs as (in the Docker image: 10001)", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
     let state = match &data_dir {
         Some(dir) => match AppState::load_from_dir(dir) {
             Ok(state) => {
-                let databases = state.databases.read().expect("databases lock poisoned");
+                let databases = state.databases.read().unwrap_or_else(|e| e.into_inner());
                 let ids: Vec<_> = databases.list_ids().collect();
                 let count = ids.len();
                 for id in ids {
@@ -152,15 +199,18 @@ async fn main() {
                 state
             }
             Err(e) => {
-                tracing::error!("failed to load registry from {}: {e} -- starting fresh", dir.display());
-                AppState::new()
+                // Not an empty server instead: it would have no data directory, so every
+                // write would be lost at the next stop. (An unreadable registry doesn't
+                // end up here, it is rebuilt from the database files.)
+                tracing::error!("can't use the data directory {}: {e}", dir.display());
+                return ExitCode::FAILURE;
             }
         },
         None => AppState::new(),
     };
     import_examples(&state);
 
-    let (host, port) = (listen_host(), listen_port());
+    let host = listen_host();
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .unwrap_or_else(|e| panic!("failed to bind {host}:{port}: {e}"));
@@ -169,22 +219,74 @@ async fn main() {
         cors: fluxolap_api::Cors::parse(&std::env::var("FLUXOLAP_CORS_ORIGINS").unwrap_or_default()),
         ui_dir: ui_dir(),
         examples_dirs: examples_dirs(),
+        hosts: fluxolap_api::Hosts::parse(&std::env::var("FLUXOLAP_ALLOWED_HOSTS").unwrap_or_default(), &host),
     };
+    if let fluxolap_api::Hosts::Only(names) = &options.hosts {
+        tracing::info!("answering to localhost, IP addresses and the names {names:?} (FLUXOLAP_ALLOWED_HOSTS)");
+    }
     if options.cors != fluxolap_api::Cors::Off {
         tracing::info!("CORS enabled for {:?}", options.cors);
     }
     if let Some(dir) = &options.ui_dir {
         tracing::info!("serving the web app in {} at /ui", dir.display());
     }
-    axum::serve(listener, fluxolap_api::router_with(state.clone(), options))
-        .with_graceful_shutdown(shutdown_signal(state.clone()))
-        .await
-        .expect("server error");
+    let (stopping, stop) = tokio::sync::oneshot::channel();
+    let signal = shutdown_signal(state.clone());
+    let serve = axum::serve(listener, fluxolap_api::router_with(state.clone(), options)).with_graceful_shutdown(async move {
+        signal.await;
+        let _ = stopping.send(());
+    });
+    let too_late = async move {
+        let _ = stop.await;
+        tokio::time::sleep(shutdown_wait).await;
+    };
+    tokio::select! {
+        result = serve.into_future() => result.expect("server error"),
+        () = too_late => tracing::warn!("requests still open {} s after the stop: not waiting for them any longer", shutdown_wait.as_secs()),
+    }
 
+    let mut code = 0;
     if data_dir.is_some() {
-        match state.save_all() {
+        // Twice: a request still running may have written something during the first save. Without that, the second has nothing to do.
+        match state.save_all().and_then(|()| state.save_all()) {
             Ok(()) => tracing::info!("saved state"),
-            Err(e) => tracing::error!("failed to save state: {e}"),
+            Err(e) => {
+                tracing::error!("failed to save state: {e}");
+                code = 1;
+            }
         }
+    }
+    // Not by returning: that would wait for the threads of requests still running.
+    std::process::exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_writable, listen_port, shutdown_wait};
+
+    #[test]
+    fn the_write_check_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("fluxolap_write_check_{}", std::process::id()));
+        assert!(check_writable(&dir).is_err(), "no such directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        check_writable(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_shutdown_wait_is_a_number_of_seconds() {
+        assert_eq!(shutdown_wait(None).unwrap().as_secs(), 5);
+        assert_eq!(shutdown_wait(Some(" 0 ")).unwrap().as_secs(), 0);
+        assert!(shutdown_wait(Some("5s")).is_err());
+    }
+
+    #[test]
+    fn a_port_that_is_none_is_an_error_not_the_default() {
+        assert_eq!(listen_port(None), Ok(7777));
+        assert_eq!(listen_port(Some("")), Ok(7777));
+        assert_eq!(listen_port(Some(" 8080 ")), Ok(8080));
+        assert!(listen_port(Some("80a")).is_err());
+        assert!(listen_port(Some("70000")).is_err());
     }
 }

@@ -47,10 +47,13 @@ Then open <http://localhost:7777/ui/> for fluxoscope or <http://localhost:7777/a
 - **Another port.** `-p 7778:7777` serves it on <http://localhost:7778/> (the second number is the port inside the container).
 - **Keep your data.** Without a data folder everything is in memory and gone when the container stops:
   ```bash
-  docker run -p 7777:7777 -e FLUXOLAP_DATA_DIR=/data -v "$HOME/fluxolap-data:/data" ghcr.io/vherolf/fluxolap:v1.0.0
+  docker run -p 7777:7777 -e FLUXOLAP_DATA_DIR=/data -v fluxolap-data:/data ghcr.io/vherolf/fluxolap:v1.0.0
   ```
-  It saves on a normal stop (`Ctrl+C`, `docker stop`), not on `docker kill`.
+  `fluxolap-data` is a Docker volume. It saves on a normal stop (`Ctrl+C`, `docker stop`), not on `docker kill`.
+- **A folder of your own for the data.** The server runs as user 10001, not as root (releases up to 4.0: as root), and doesn't start if it can't write to the folder. Either run it as yourself: `mkdir -p "$HOME/fluxolap-data"`, then the command above with `--user "$(id -u):$(id -g)" -v "$HOME/fluxolap-data:/data"`; or give the folder to that user: `sudo chown -R 10001:10001 <folder>`. A folder or volume filled by a release up to 4.0 belongs to root and needs one of the two (for a volume: `docker run --rm --user 0 --entrypoint chown -v fluxolap-data:/data ghcr.io/vherolf/fluxolap -R 10001:10001 /data`).
+- **Health.** The image has a health check (`docker ps` shows the result): the server answers requests.
 - **In the background.** `docker run -d --name fluxolap -p 7777:7777 ghcr.io/vherolf/fluxolap`, then `docker logs fluxolap`, and `docker stop fluxolap` to stop it.
+- **Only for this computer.** The server has no login. `-p 127.0.0.1:7777:7777 -e FLUXOLAP_ALLOWED_HOSTS=localhost` publishes it on this computer only and also keeps web pages you visit from reaching it under a name of their own (see [Security](#security)).
 - **Without the examples.** Add `-e FLUXOLAP_EXAMPLES=`.
 - **fluxoterm.** `docker exec -it fluxolap fluxoterm` runs the terminal client inside a container named `fluxolap`.
 
@@ -62,7 +65,7 @@ Proxmox VE 9.1 and newer can make an LXC container straight from the Docker imag
 2. **Create the container** from that template (*Create CT*, or `pct create`), with a network interface on your bridge.
 3. **Start it** and open `http://<container-ip>:7777/ui/`.
 
-- **Keep your data.** Add a mount point at `/data` (e.g. `pct set <id> --mp0 local-lvm:4,mp=/data`) and the environment variable `FLUXOLAP_DATA_DIR=/data` (*Options* → *Environment*). It saves on *Shutdown* (`pct shutdown <id>`), not on *Stop* (`pct stop <id>`), which kills the container.
+- **Keep your data.** Add a mount point at `/data` (e.g. `pct set <id> --mp0 local-lvm:4,mp=/data`) and the environment variable `FLUXOLAP_DATA_DIR=/data` (*Options* → *Environment*). The server runs as user 10001 in the container, so the mount point has to be writable for that user; if it isn't, the server doesn't start and its log says so. It saves on *Shutdown* (`pct shutdown <id>`), not on *Stop* (`pct stop <id>`), which kills the container.
 - **Upgrade.** Pull the new tag and create a new container with the same mount point. Pin a version tag, as with Docker.
 - **fluxoterm.** `pct exec <id> -- fluxoterm` on the Proxmox host.
 - **Without the examples.** Set the environment variable `FLUXOLAP_EXAMPLES` to an empty value.
@@ -301,18 +304,23 @@ This builds every crate in the workspace, including the `fluxolap` binary (`crat
 cargo run --release -p fluxolap-server
 ```
 
-Listens on `0.0.0.0:7777`; override with `FLUXOLAP_HOST` (e.g. `127.0.0.1`: only programs on the same machine) and `FLUXOLAP_PORT`. There is no authentication: whoever reaches the port can read and change every database. Writes stay in memory until `POST /api/v1/save` (or `.../databases/{db}/save`), an unload or a clean shutdown. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
+Listens on `0.0.0.0:7777`; override with `FLUXOLAP_HOST` (e.g. `127.0.0.1`: only programs on the same machine) and `FLUXOLAP_PORT` (a value that isn't a port number stops the server with an error). There is no authentication: whoever reaches the port can read and change every database. Writes stay in memory until `POST /api/v1/save` (or `.../databases/{db}/save`), an unload or a clean shutdown. `FLUXOLAP_EXAMPLES=<dir>` imports the example databases in `<dir>` at startup (build them with `cargo run --release -p xtask -- examples`, which writes `target/examples`). Open `http://localhost:7777/`, which redirects to the interactive API docs (Swagger UI) at `/api/v1/docs`. The docs are served from the binary itself and work offline. The OpenAPI spec is at `/api/v1/openapi.json`.
 
 ### Security
 
 fluxolap has **no authentication**: anyone who can reach its port can read, change and delete every database. It listens on all network interfaces (`0.0.0.0:7777`), so:
 - run it on your own machine or a trusted network, or behind a firewall;
 - to offer it to others, put a reverse proxy in front that handles TLS and logins (fluxolap speaks plain HTTP);
-- cross-origin browser requests are off by default; `FLUXOLAP_CORS_ORIGINS` allows specific origins (or `*`).
+- requests from web pages of other sites are refused (403, `origin_not_allowed`), not only their answers withheld; `FLUXOLAP_CORS_ORIGINS` allows specific origins (or `*`). Clients that are not browsers send no `Origin` and don't notice;
+- a web page can also point its own host name at your server (DNS rebinding) and then counts as the server's own site. Against that the server can check the name it is called by (the `Host` header). `localhost` and IP addresses are always fine. Listening on a loopback address (`FLUXOLAP_HOST=127.0.0.1`), it refuses every other name (403, `host_not_allowed`); on any other address, the default, it can't know its names and accepts all, until `FLUXOLAP_ALLOWED_HOSTS` lists them (comma-separated, without ports). **Set it** in Docker, and when a reverse proxy on the same machine passes the public name on to a server on `127.0.0.1`.
 
 ### Persistence
 
-By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
+By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. If the directory can't be used or written to, the server doesn't start. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
+
+A stop waits up to 5 seconds for requests that are still being answered, then saves and exits in any case, so a client that stopped reading can't hold the save up. `FLUXOLAP_SHUTDOWN_WAIT` sets the seconds; keep it well below the time your process manager waits before it kills (Docker: 10 seconds, `--stop-timeout`), as saving comes after it.
+
+A save also compacts cubes with 50,000 or more newly written cells (at least 2 % of the cube), which makes them smaller in memory.
 
 ```bash
 FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
@@ -351,10 +359,11 @@ FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server
 | `/databases/{db}/dimensions/{dim}/elements/{el}` | `GET`, `PATCH`, `DELETE` |
 | `/databases/{db}/cubes` | `GET` list, `POST` create |
 | `/databases/{db}/cubes/{cube}` | `GET`, `PATCH` rename, `DELETE` |
+| `/databases/{db}/cubes/{cube}/compact` | `POST` move newly written cells into the compressed store, e.g. at the end of a load; changes no value |
 | `/databases/{db}/cubes/{cube}/cells` | `GET` page through stored cells (small cubes: each page skips the cells before it); `PUT` batch write (`"mode": "add"` adds to the stored numbers; `"splash": false` stores values as they are, also at consolidated coordinates, as an attribute cube needs); `DELETE` clear all |
 | `/databases/{db}/cubes/{cube}/cells/clear` | `POST` clear the stored cells of an `area` (a consolidated element covers its base elements, an empty list the whole dimension) |
-| `/databases/{db}/cubes/{cube}/cells/export` | `POST` stream the stored cells of an `area` (or of the whole cube), any size: NDJSON, one `[id, …, id, value]` per line, then `{"total": n}`; a consolidated element stands for its base elements, an empty list for all base elements; nothing aggregates |
-| `/databases/{db}/cubes/{cube}/cells/query` | `POST` batch read (`paths` or `area`); `"skip_empty": true` leaves out cells without a value (a sparse area comes back small) |
+| `/databases/{db}/cubes/{cube}/cells/export` | `POST` stream the stored cells of an `area` (or of the whole cube), any size: NDJSON, one `[id, …, id, value]` per line, then `{"total": n}`; a consolidated element stands for its base elements, an empty list for all base elements; nothing aggregates. `"consolidate": false` takes the elements as they are, an empty list then means all elements |
+| `/databases/{db}/cubes/{cube}/cells/query` | `POST` batch read (`paths` or `area`); `"skip_empty": true` leaves out cells without a value (a sparse area comes back small); `"consolidate": false` reads the value stored at each path itself instead of the sum below it, e.g. the attributes of consolidated elements |
 | `/databases/{db}/cubes/{cube}/cells/{path}` | `GET`, `PUT` one cell; `path` like `3,17` or `North,Jan` |
 | `/databases/{db}/cubes/{cube}/locks` | `GET` list, `POST` lock an area (or the whole cube) |
 | `/databases/{db}/cubes/{cube}/locks/{lock}` | `GET`; `POST .../commit`, `POST .../rollback?steps=n` |
@@ -367,7 +376,8 @@ Elements and cells are loaded in batches: one request carries up to hundreds of 
 
 - **Element batches are all-or-nothing.** They run against a copy of the dimension, which replaces the original only if every item succeeds. A failure reports the item's `index` and changes nothing. Children may name elements created elsewhere in the same batch, so a whole hierarchy loads in one request.
 - **`PUT .../elements` upserts by name** and is idempotent, so re-sending the same dimension is harmless. An existing element takes the item's `type`, `children` (when given) replace its child list, and omitted `children` are kept.
-- **Deleting elements clears their cells** in every cube that uses the dimension, so no cell is left pointing at a deleted element.
+- **Deleting elements clears their cells** in every cube that uses the dimension, so no cell is left pointing at a deleted element. A rollback doesn't bring them back.
+- **Giving a base element children deletes its cells** (not its attributes): from then on its value is the sum of its children. Load the hierarchy before the cells.
 - **Cell writes apply in order.** Consecutive base-cell writes are stored in one storage call. A path with a consolidated element splashes the value down to its base cells, and `null` there clears them. Every path is validated before anything is written. The one exception is a splash refused for being too large (422 with `index`), which leaves the items before it written.
 
 ```bash
@@ -439,6 +449,7 @@ cargo test                                    # unit, property, engine and REST 
 ```bash
 cargo run --release -p xtask -- membench [cells dims]    # fluxolap-storage bytes/cell
 cargo run --release -p xtask -- writebench [cells dims]  # per-cell write classification cost
+cargo run --release -p xtask -- readbench [cells]        # consolidated reads, by request size
 cargo run --release -p xtask -- examples [out_dir]       # build the example databases (default target/examples)
 ```
 

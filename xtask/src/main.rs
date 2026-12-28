@@ -3,9 +3,11 @@
 //!
 //!   cargo run -p xtask -- membench [cells dims]   (see `membench.rs`)
 //!   cargo run -p xtask -- writebench [cells dims]  (see `writebench.rs`)
+//!   cargo run --release -p xtask -- readbench [cells]  (see `readbench.rs`)
 //!   cargo run -p xtask -- examples [out_dir]      (builds the example databases, default `target/examples`)
 
 mod membench;
+mod readbench;
 mod writebench;
 
 // mimalloc, not the platform default: glibc malloc keeps freed memory
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
     let Some(cmd) = args.next() else {
         eprintln!("usage: cargo run -p xtask -- membench [cells dims]");
         eprintln!("       cargo run -p xtask -- writebench [cells dims]");
+        eprintln!("       cargo run --release -p xtask -- readbench [cells]");
         eprintln!("       cargo run -p xtask -- examples [out_dir]");
         return ExitCode::from(2);
     };
@@ -28,6 +31,7 @@ fn main() -> ExitCode {
     match cmd.as_str() {
         "membench" => membench::run(&rest),
         "writebench" => writebench::run(&rest),
+        "readbench" => readbench::run(&rest),
         "examples" => return examples(rest.first().map(String::as_str)),
         other => {
             eprintln!("unknown xtask command: {other}");

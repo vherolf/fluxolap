@@ -196,6 +196,45 @@ fn value_len(data: &[u8], offset: usize) -> usize {
     }
 }
 
+/// `decode_dim_step` and `decode_value` for bytes that may not be ours (`ColdRun::validate`):
+/// reads from the front of `data`, `None` where those would panic or decode nonsense.
+fn checked_dim_step(data: &mut &[u8], prev: Option<u64>) -> Option<u64> {
+    let Some(prev) = prev else { return Some(u64::from_le_bytes(checked_take(data)?)) };
+    let [tag] = checked_take(data)?;
+    let delta = match tag {
+        0 => 0,
+        1 => 1,
+        2 => i8::from_le_bytes(checked_take(data)?).into(),
+        3 => i16::from_le_bytes(checked_take(data)?).into(),
+        4 => i32::from_le_bytes(checked_take(data)?).into(),
+        5 => return Some(u64::from_le_bytes(checked_take(data)?)),
+        _ => return None,
+    };
+    prev.checked_add_signed(delta)
+}
+
+fn checked_skip_value(data: &mut &[u8]) -> Option<()> {
+    let [tag] = checked_take(data)?;
+    match tag {
+        0 => checked_take::<1>(data).map(drop),
+        1 | 2 => checked_take::<4>(data).map(drop),
+        3 => checked_take::<8>(data).map(drop),
+        4 => {
+            let len = u32::from_le_bytes(checked_take(data)?) as usize;
+            let (text, rest) = data.split_at_checked(len)?;
+            *data = rest;
+            std::str::from_utf8(text).ok().map(drop)
+        }
+        _ => None,
+    }
+}
+
+fn checked_take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
+    let (taken, rest) = data.split_first_chunk::<N>()?;
+    *data = rest;
+    Some(*taken)
+}
+
 /// Forward-only decode state over one `ColdRun`: the current row's ids live
 /// in one reusable buffer, so scanning N rows costs no allocation per row
 /// (the previous `decode_row` allocated a fresh `Vec<u64>` for every row it
@@ -404,6 +443,52 @@ mod bulk_bytes {
 }
 
 impl ColdRun {
+    /// Whether this run, read from a file, is one `ColdRunBuilder` could have written for a cube
+    /// with `n_dims` dimensions: every row decodes, in ascending order, and the restarts are where
+    /// they claim to be. Every reader relies on that and panics otherwise. Decodes the whole run.
+    pub(crate) fn validate(&self, n_dims: usize) -> bool {
+        use rayon::prelude::*;
+        if self.len == 0 {
+            return self.stream.is_empty() && self.restarts.is_empty();
+        }
+        let restarts = &self.restarts;
+        let Some(first) = restarts.first() else { return false };
+        // The interval all readers derive from the first two restarts (`interval`).
+        let interval = restarts.get(1).map_or(self.len, |second| second.row);
+        let regular = first.row == 0
+            && first.offset == 0
+            && interval > 0
+            && restarts.len() == self.len.div_ceil(interval)
+            && restarts.iter().enumerate().all(|(i, r)| Some(r.row) == i.checked_mul(interval) && r.ids.len() == n_dims);
+        if self.n_dims != n_dims || n_dims == 0 || !regular {
+            return false;
+        }
+        (0..restarts.len()).into_par_iter().all(|i| {
+            let (start, next) = (&restarts[i], restarts.get(i + 1));
+            let (end_row, end) = next.map_or((self.len, self.stream.len()), |r| (r.row, r.offset));
+            let Some(mut data) = self.stream.get(start.offset..end) else { return false };
+            let mut ids = start.ids.clone();
+            let mut previous = Vec::with_capacity(n_dims);
+            for row in start.row..end_row {
+                let is_first = row == start.row;
+                previous.clone_from(&ids);
+                for id in ids.iter_mut() {
+                    let Some(v) = checked_dim_step(&mut data, (!is_first).then_some(*id)) else { return false };
+                    // Not every u64 is an element id, and one that isn't would compare differently once converted.
+                    if KeyData::from_ffi(v).as_ffi() != v {
+                        return false;
+                    }
+                    *id = v;
+                }
+                let in_order = if is_first { ids == previous } else { ids > previous };
+                if !in_order || checked_skip_value(&mut data).is_none() {
+                    return false;
+                }
+            }
+            data.is_empty() && next.is_none_or(|r| r.ids > ids)
+        })
+    }
+
     pub(crate) fn n_dims(&self) -> usize {
         self.n_dims
     }
@@ -595,8 +680,12 @@ impl ColdRun {
 
     /// Streams every row through `fold` without materializing the cube:
     /// each restart-delimited block is decoded independently in parallel
-    /// into one reusable path buffer (no per-row allocation), folded into a
-    /// per-block accumulator, and the accumulators combined with `reduce`.
+    /// into one reusable path buffer (no per-row allocation) and folded into
+    /// an accumulator that a worker keeps for the whole run of blocks it is
+    /// given; the accumulators are combined with `reduce`. Not one
+    /// accumulator per block: an area read's is an array as large as the
+    /// request, and allocating and merging that every `RESTART_INTERVAL`
+    /// rows cost more than decoding them.
     /// The counterpart of `iter_parallel` for callers that aggregate -- a
     /// view/area read touches every stored cell but keeps only a handful of
     /// results, so building a `Vec` of every cell (the old `iter_cube` +
@@ -618,9 +707,8 @@ impl ColdRun {
         let blocks: Vec<usize> = self.relevant_blocks(prefix).into_iter().flatten().collect();
         blocks
             .into_par_iter()
-            .map(|ri| {
+            .fold(identity, |mut acc, ri| {
                 let end_row = self.restarts.get(ri + 1).map(|r| r.row).unwrap_or(self.len);
-                let mut acc = identity();
                 let mut cursor = Cursor::new(self);
                 cursor.position_at_restart(ri);
                 let mut path = vec![ElementId::default(); self.n_dims];
@@ -738,6 +826,18 @@ pub(crate) fn merge(old: Option<&ColdRun>, hot_sorted: &[(CellPath, CellValue)],
     builder.finish()
 }
 
+/// `old` without the rows `keep` refuses.
+pub(crate) fn filtered(old: &ColdRun, keep: impl Fn(&[ElementId]) -> bool) -> ColdRun {
+    let mut builder = ColdRunBuilder::new(old.n_dims);
+    old.scan_in_order(&[], &mut |path, value| {
+        if keep(path) {
+            builder.push(path, value);
+        }
+        true
+    });
+    builder.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +939,53 @@ mod tests {
             assert_eq!(got, &run.get(t), "batched result differs from single lookup for {t:?}");
         }
         assert!(out.iter().any(|o| o.is_some()) && out.iter().any(|o| o.is_none()));
+    }
+
+    #[test]
+    fn validate_accepts_what_the_builder_writes() {
+        let (rows, _keys) = sample(2600);
+        for interval in [7usize, RESTART_INTERVAL, 1024, 5000] {
+            assert!(build(&rows, interval).validate(4), "interval {interval}");
+        }
+        assert!(build(&rows[..1], RESTART_INTERVAL).validate(4));
+        assert!(!build(&rows, RESTART_INTERVAL).validate(3), "another cube's dimensions");
+    }
+
+    /// Any single damaged byte of the stream is either found or harmless: what `validate`
+    /// accepts can be read from end to end, in order, without a panic.
+    #[test]
+    fn what_validate_accepts_can_be_read() {
+        let (rows, _keys) = sample(300);
+        let good = build(&rows, 32);
+        let mut refused = 0;
+        for at in 0..good.stream.len() {
+            for flip in [1u8, 4, 0x80, 0xff] {
+                let mut run = good.clone();
+                run.stream[at] ^= flip;
+                if !run.validate(4) {
+                    refused += 1;
+                    continue;
+                }
+                let paths: Vec<Vec<u64>> = run.iter().map(|(path, _)| path_ffi(&path)).collect();
+                assert_eq!(paths.len(), rows.len());
+                assert!(paths.is_sorted());
+            }
+        }
+        assert!(refused > good.stream.len(), "most damage is found: {refused}");
+
+        let damaged = |damage: &dyn Fn(&mut ColdRun)| {
+            let mut run = good.clone();
+            damage(&mut run);
+            assert!(!run.validate(4));
+        };
+        damaged(&|run| run.stream.truncate(run.stream.len() - 1));
+        damaged(&|run| run.len += 1);
+        damaged(&|run| run.len = usize::MAX);
+        damaged(&|run| run.restarts.clear());
+        damaged(&|run| run.restarts[1].row = 0);
+        damaged(&|run| run.restarts[2].offset = usize::MAX);
+        damaged(&|run| run.restarts[1].ids.clear());
+        damaged(&|run| drop(run.restarts.pop()));
     }
 
     #[test]

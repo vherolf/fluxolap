@@ -347,15 +347,55 @@ impl Dimension {
 
     /// Height above the leaves: 0 for a leaf, else `1 + max(level of each
     /// child)`. Matches the standard OLAP "level" convention (leaves are
-    /// level 0). Recursive with no memoization -- fine at the usual scale
-    /// (hierarchies are small, single-digit-thousands of elements at
-    /// most); revisit if this ever shows up in a profile.
+    /// level 0). Visits everything below `id`; for many elements at once
+    /// use `levels`, which visits each element only once.
     pub fn level(&self, id: ElementId) -> u32 {
-        let children = self.children_of(id);
-        if children.is_empty() {
-            0
-        } else {
-            1 + children.iter().map(|&(c, _)| self.level(c)).max().unwrap_or(0)
+        self.level_with(id, &mut HashMap::new())
+    }
+
+    /// `level` of each of `ids`, in one pass over the hierarchy below them.
+    pub fn levels(&self, ids: impl IntoIterator<Item = ElementId>) -> Vec<u32> {
+        let mut known = HashMap::new();
+        ids.into_iter().map(|id| self.level_with(id, &mut known)).collect()
+    }
+
+    /// `known` holds the levels of the consolidated elements found so far.
+    /// A stack of its own instead of recursion: a chain as deep as the
+    /// dimension is a valid hierarchy, and would overflow the thread's.
+    fn level_with(&self, id: ElementId, known: &mut HashMap<ElementId, u32>) -> u32 {
+        if self.children_of(id).is_empty() {
+            return 0;
+        }
+        if let Some(&level) = known.get(&id) {
+            return level;
+        }
+        // Per open element: its remaining children, and its level as far as known. An open
+        // element is in `known` too, so that even a cycle (a damaged file) ends.
+        known.insert(id, 1);
+        let mut open = vec![(id, self.children_of(id).iter(), 1u32)];
+        loop {
+            let (element, children, level) = open.last_mut().expect("returns when the last one is closed");
+            if let Some(&(child, _)) = children.next() {
+                let below = self.children_of(child);
+                if below.is_empty() {
+                    continue;
+                }
+                match known.get(&child) {
+                    Some(&child_level) => *level = (*level).max(child_level + 1),
+                    None => {
+                        known.insert(child, 1);
+                        open.push((child, below.iter(), 1));
+                    }
+                }
+                continue;
+            }
+            let (element, closed) = (*element, *level);
+            known.insert(element, closed);
+            open.pop();
+            match open.last_mut() {
+                Some((_, _, level)) => *level = (*level).max(closed + 1),
+                None => return closed,
+            }
         }
     }
 
@@ -524,6 +564,65 @@ impl Dimension {
         Ok(())
     }
 
+    /// `move_element` for many elements, applied in order, with the same result: one call each would
+    /// renumber the dimension once per element. Nothing is moved if one of them doesn't exist.
+    pub fn move_elements(&mut self, moves: &[(ElementId, u32)]) -> Result<(), DomainError> {
+        if let &[(id, position)] = moves {
+            return self.move_element(id, position);
+        }
+        if moves.iter().any(|&(id, _)| !self.elements.contains_key(id)) {
+            return Err(DomainError::NotFound);
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        // The order, in blocks, and which block each element is in: a move touches two blocks and
+        // walks the list of blocks once.
+        const BLOCK: usize = 512;
+        type Blocks = (Vec<Vec<ElementId>>, HashMap<ElementId, usize>);
+        fn blocks(order: &[ElementId]) -> Blocks {
+            let blocks: Vec<Vec<ElementId>> = order.chunks(BLOCK).map(<[ElementId]>::to_vec).collect();
+            let block_of = blocks.iter().enumerate().flat_map(|(b, ids)| ids.iter().map(move |&id| (id, b))).collect();
+            (blocks, block_of)
+        }
+        let mut order: Vec<(u32, ElementId)> = self.elements.iter().map(|(id, e)| (e.position, id)).collect();
+        order.sort_unstable();
+        let order: Vec<ElementId> = order.into_iter().map(|(_, id)| id).collect();
+        let last = order.len() - 1;
+        let (mut list, mut block_of) = blocks(&order);
+        for &(id, position) in moves {
+            let from = block_of[&id];
+            let at = list[from].iter().position(|&e| e == id).expect("listed in its block");
+            list[from].remove(at);
+            let mut at = (position as usize).min(last);
+            let mut to = 0;
+            while at > list[to].len() {
+                at -= list[to].len();
+                to += 1;
+            }
+            list[to].insert(at, id);
+            block_of.insert(id, to);
+            if list[to].len() > 4 * BLOCK {
+                (list, block_of) = blocks(&list.concat());
+            }
+        }
+        let mut changed = false;
+        for (position, id) in list.into_iter().flatten().enumerate() {
+            let element = self.elements.get_mut(id).expect("listed above");
+            changed |= element.position != position as u32;
+            element.position = position as u32;
+        }
+        if changed {
+            self.changed();
+        }
+        Ok(())
+    }
+
+    /// The elements that have children.
+    pub fn consolidated(&self) -> HashSet<ElementId> {
+        self.relations.children.iter().filter(|(_, children)| !children.is_empty()).map(|(&id, _)| id).collect()
+    }
+
     pub fn find_element_by_position(&self, position: u32) -> Option<ElementId> {
         self.elements.iter().find(|(_, e)| e.position == position).map(|(id, _)| id)
     }
@@ -536,18 +635,111 @@ impl Dimension {
     /// `expand_cube_path` in `fluxolap-engine` for how a single
     /// dimension's expansion becomes a full cube coordinate's expansion
     /// (cartesian product across dimensions).
+    ///
+    /// A leaf appears once for each consolidated parent it has below `id`,
+    /// so callers **sum** the weights per leaf. Each consolidated element is
+    /// visited once, with the summed weight of all paths to it: one entry
+    /// per path would be exponential for diamonds on top of each other
+    /// (30 of them: a billion entries). In a tree the order is that of the
+    /// children, depth first. Not recursive, see `level_with`.
     pub fn expand_to_base(&self, id: ElementId) -> Vec<(ElementId, f64)> {
         let children = self.children_of(id);
         if children.is_empty() {
             return vec![(id, 1.0)];
         }
-        let mut result = Vec::new();
-        for &(child, weight) in children {
-            for (leaf, w) in self.expand_to_base(child) {
-                result.push((leaf, weight * w));
+        // First the structure: every consolidated element below `id` gets a number,
+        // `edges` the weighted edges to other consolidated elements, `result` the
+        // edges to leaves (weight of the edge alone), `from` where each of them starts.
+        let mut number: HashMap<ElementId, usize> = HashMap::from([(id, 0)]);
+        let mut edges: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
+        let mut closed: Vec<usize> = Vec::new();
+        let mut result: Vec<(ElementId, f64)> = Vec::with_capacity(children.len());
+        let mut from: Vec<usize> = Vec::with_capacity(children.len());
+        let mut open = vec![(0usize, children.iter())];
+        while let Some((n, children)) = open.last_mut() {
+            let n = *n;
+            let Some(&(child, weight)) = children.next() else {
+                closed.push(n);
+                open.pop();
+                continue;
+            };
+            let below = self.children_of(child);
+            if below.is_empty() {
+                result.push((child, weight));
+                from.push(n);
+                continue;
+            }
+            let next = number.len();
+            let c = *number.entry(child).or_insert(next);
+            edges[n].push((c, weight));
+            if c == next {
+                edges.push(Vec::new());
+                open.push((c, below.iter()));
             }
         }
+        // Then the weights, parents before their children: an element is closed after
+        // everything below it, so the reverse order has all paths to it summed up in time.
+        let mut total = vec![0.0f64; edges.len()];
+        total[0] = 1.0;
+        for &n in closed.iter().rev() {
+            for &(c, weight) in &edges[n] {
+                total[c] += total[n] * weight;
+            }
+        }
+        for ((_, weight), n) in result.iter_mut().zip(from) {
+            *weight *= total[n];
+        }
         result
+    }
+
+    /// Whether this dimension, read from a file, is one the methods above could have made:
+    /// they rely on it (an unknown child or a cycle would never be noticed later).
+    pub fn validate(&self) -> Result<(), String> {
+        let name = &self.name;
+        let (mut wire_ids, mut names) = (HashSet::new(), HashSet::new());
+        for el in self.elements.values() {
+            if el.name.is_empty() || !names.insert(el.name.as_str()) {
+                return Err(format!("dimension '{name}' has an element without a name or two named '{}'", el.name));
+            }
+            if !wire_ids.insert(el.wire_id) || el.wire_id >= self.next_element_wire_id {
+                return Err(format!("dimension '{name}' has an invalid or duplicate element id {}", el.wire_id));
+            }
+        }
+        let known = |id: ElementId| self.elements.contains_key(id);
+        let mut edges: HashSet<(ElementId, ElementId)> = HashSet::new();
+        for (&parent, children) in &self.relations.children {
+            if !known(parent) || !children.iter().all(|&(child, _)| known(child) && edges.insert((parent, child))) {
+                return Err(format!("dimension '{name}' has a consolidation of an unknown element or the same one twice"));
+            }
+        }
+        let mut inverse = 0;
+        for (&child, parents) in &self.relations.parents {
+            inverse += parents.len();
+            if !parents.iter().all(|&parent| edges.contains(&(parent, child))) {
+                return Err(format!("dimension '{name}' has a parent that doesn't list its child"));
+            }
+        }
+        if inverse != edges.len() {
+            return Err(format!("dimension '{name}' has a child that doesn't list its parent"));
+        }
+        // Every element whose parents are all taken away can be, unless there is a cycle.
+        let mut parents_left: HashMap<ElementId, usize> = self.relations.parents.iter().map(|(&child, parents)| (child, parents.len())).collect();
+        let mut free: Vec<ElementId> = self.elements.keys().filter(|&id| self.parents_of(id).is_empty()).collect();
+        let mut taken = 0;
+        while let Some(id) = free.pop() {
+            taken += 1;
+            for &(child, _) in self.children_of(id) {
+                let left = parents_left.get_mut(&child).expect("every child lists its parent, checked above");
+                *left -= 1;
+                if *left == 0 {
+                    free.push(child);
+                }
+            }
+        }
+        if taken != self.elements.len() {
+            return Err(format!("dimension '{name}' has a cycle in its hierarchy"));
+        }
+        Ok(())
     }
 }
 
@@ -570,6 +762,19 @@ impl DimensionTable {
         for dim in self.dimensions.values_mut() {
             dim.rebuild_wire_id_index();
         }
+    }
+
+    /// `Dimension::validate` for every dimension, and that their names and ids are unique. For
+    /// the tables of one database file (all of one database).
+    pub fn validate(&self) -> Result<(), String> {
+        let (mut wire_ids, mut names) = (HashSet::new(), HashSet::new());
+        for dim in self.dimensions.values() {
+            if dim.name.is_empty() || !names.insert(dim.name.as_str()) || !wire_ids.insert(dim.wire_id) || dim.wire_id >= self.next_wire_id {
+                return Err(format!("dimension '{}' has an invalid or duplicate name or id", dim.name));
+            }
+            dim.validate()?;
+        }
+        Ok(())
     }
 
     /// `Dimension::normalize_positions` for every dimension; returns how many changed.
@@ -697,6 +902,22 @@ mod tests {
         let mut t = DimensionTable::new();
         let id = t.create(db, "Regions", DIM_TYPE_NORMAL).unwrap();
         t.get(id).unwrap().clone()
+    }
+
+    #[test]
+    fn moving_many_elements_equals_moving_them_one_by_one() {
+        let mut many = new_dim();
+        let ids: Vec<ElementId> = (0..3000).map(|i| many.create_element(&format!("e{i}"), 1).unwrap()).collect();
+        let mut single = many.clone();
+        // Many to the same place too, so that a block outgrows its size.
+        let moves: Vec<(ElementId, u32)> = (0..6000usize).map(|i| (ids[i * 7919 % 3000], if i % 3 == 0 { 1700 } else { (i * 104_729 % 3100) as u32 })).collect();
+        many.move_elements(&moves).unwrap();
+        for &(id, position) in &moves {
+            single.move_element(id, position).unwrap();
+        }
+        assert!(ids.iter().all(|&id| many.get_element(id).unwrap().position == single.get_element(id).unwrap().position));
+        many.destroy_element(ids[0]).unwrap();
+        assert!(matches!(many.move_elements(&[(ids[1], 0), (ids[0], 1)]), Err(DomainError::NotFound)));
     }
 
     #[test]
@@ -1193,8 +1414,82 @@ mod tests {
         dim.add_children(top, &[(left, 1.0), (right, 1.0)]).unwrap();
 
         let expansion = dim.expand_to_base(top);
-        assert_eq!(expansion.len(), 2, "bottom must appear once per path, not deduplicated");
+        assert_eq!(expansion.len(), 2, "bottom must appear once per parent, not deduplicated");
         assert!(expansion.iter().all(|&(id, w)| id == bottom && w == 1.0));
+    }
+
+    /// A chain of `n` elements, the first at the top; each weighs its child `weight`.
+    fn chain(n: usize, weight: f64) -> (Dimension, Vec<ElementId>) {
+        let mut dim = new_dim();
+        let ids: Vec<ElementId> = (0..n).map(|i| dim.create_element(&format!("e{i}"), 1).unwrap()).collect();
+        for pair in ids.windows(2) {
+            dim.add_children(pair[0], &[(pair[1], weight)]).unwrap();
+        }
+        (dim, ids)
+    }
+
+    #[test]
+    fn a_very_deep_hierarchy_is_walked_without_recursion() {
+        const N: usize = 200_000;
+        let (dim, ids) = chain(N, -1.0);
+        assert_eq!(dim.level(ids[0]), N as u32 - 1);
+        assert_eq!(dim.levels(ids.iter().copied()), (0..N as u32).rev().collect::<Vec<_>>());
+        // N - 1 edges, an odd number.
+        assert_eq!(dim.expand_to_base(ids[0]), vec![(ids[N - 1], -1.0)]);
+        assert_eq!(dim.validate(), Ok(()));
+    }
+
+    #[test]
+    fn diamonds_on_top_of_each_other_are_not_expanded_path_by_path() {
+        const N: usize = 60;
+        let mut dim = new_dim();
+        let mut new = |name: String| dim.create_element(&name, 1).unwrap();
+        let tops: Vec<ElementId> = (0..=N).map(|i| new(format!("t{i}"))).collect();
+        let sides: Vec<[ElementId; 2]> = (0..N).map(|i| [new(format!("l{i}")), new(format!("r{i}"))]).collect();
+        for i in 0..N {
+            dim.add_children(tops[i], &[(sides[i][0], 1.0), (sides[i][1], 1.0)]).unwrap();
+            dim.add_children(sides[i][0], &[(tops[i + 1], 1.0)]).unwrap();
+            dim.add_children(sides[i][1], &[(tops[i + 1], 1.0)]).unwrap();
+        }
+        assert_eq!(dim.level(tops[0]), 2 * N as u32);
+        let expansion = dim.expand_to_base(tops[0]);
+        assert_eq!(expansion.len(), 2);
+        assert!(expansion.iter().all(|&(leaf, _)| leaf == tops[N]));
+        assert_eq!(expansion.iter().map(|e| e.1).sum::<f64>(), 2f64.powi(N as i32), "one for each of the 2^60 paths");
+    }
+
+    #[test]
+    fn a_tree_expands_in_the_order_of_its_children() {
+        let mut dim = new_dim();
+        let [top, a, group, b, c] = ["top", "a", "group", "b", "c"].map(|n| dim.create_element(n, 1).unwrap());
+        dim.add_children(group, &[(b, 3.0)]).unwrap();
+        dim.add_children(top, &[(a, 1.0), (group, 2.0), (c, -1.0)]).unwrap();
+        assert_eq!(dim.expand_to_base(top), vec![(a, 1.0), (b, 6.0), (c, -1.0)]);
+    }
+
+    #[test]
+    fn validate_finds_what_only_a_damaged_file_can_hold() {
+        let damaged = |damage: &dyn Fn(&mut Dimension, &[ElementId])| {
+            let (mut dim, ids) = chain(3, 1.0);
+            damage(&mut dim, &ids);
+            // A walk still ends.
+            dim.level(ids[0]);
+            dim.expand_to_base(ids[0]);
+            dim.validate().unwrap_err()
+        };
+        let cycle = damaged(&|dim, ids| {
+            dim.relations.children.insert(ids[2], vec![(ids[0], 1.0)]);
+            dim.relations.parents.insert(ids[0], vec![ids[2]]);
+        });
+        assert!(cycle.contains("cycle"), "{cycle}");
+        let unknown = damaged(&|dim, ids| drop(dim.elements.remove(ids[2])));
+        assert!(unknown.contains("unknown element"), "{unknown}");
+        let one_sided = damaged(&|dim, ids| drop(dim.relations.parents.remove(&ids[1])));
+        assert!(one_sided.contains("doesn't list its parent"), "{one_sided}");
+        let twice = damaged(&|dim, ids| dim.elements[ids[1]].name = "e0".into());
+        assert!(twice.contains("two named"), "{twice}");
+        let id = damaged(&|dim, ids| dim.elements[ids[1]].wire_id = 0);
+        assert!(id.contains("element id"), "{id}");
     }
 
     #[test]
@@ -1339,7 +1634,7 @@ mod tests {
         /// For any randomly-built hierarchy (built the same way as
         /// `hierarchy_stays_consistent_under_random_edits`, including
         /// operations that get legitimately rejected), the production
-        /// recursive `expand_to_base` and the independent iterative
+        /// `expand_to_base` and the independent iterative
         /// reference above must agree on the total weight reaching each
         /// leaf, for every element in the dimension -- this is the
         /// direct analogue of PLAN.md's "consolidation weight math"
@@ -1362,7 +1657,7 @@ mod tests {
                 let reference = weight_by_leaf(&expand_to_base_reference(&dim, id));
                 // Tolerance-based, not exact HashMap equality: the two
                 // implementations sum per-leaf contributions in different
-                // orders (recursive pre-order vs. iterative stack pops),
+                // orders,
                 // and IEEE 754 addition isn't associative -- exact
                 // equality would be a flaky test for reasons that have
                 // nothing to do with a real bug.

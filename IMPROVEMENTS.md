@@ -4,35 +4,47 @@ Suggested improvements we maybe decide about later
 
 fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sweep of the server crates, and the top items were re-checked against the code. Nothing was built or run, and fluxoterm, fluxoscope and the LibreOffice client were only skimmed. What has been fixed since is under **Done** at the end.
 
-## Verified findings (code re-read)
+## Open (checked against the code on 2026-12-28)
 
-1. **`in_flight` metric leak** (`crates/fluxolap-api/src/handlers/stats.rs`, around line 55): if the client disconnects, the future is dropped before `fetch_sub`, so the counter drifts up forever. A drop guard would fix it.
+- **Undo log of an area lock** grows without bound until the lock is committed or rolled back.
+- **`with_dimension_copy`** clones the whole dimension on every element write.
 
-## Reported by the exploration pass (not re-verified)
+## Suggested order
 
-- No `spawn_blocking`: zstd, bincode, rayon scans and whole-dimension clones run on tokio workers.
-- The import endpoint takes unbounded bincode with no structural validation (OOM or panic from a crafted file). With no auth and CORS `*`, this is a remote DoS.
-- Unbounded recursion in `level()` and `expand_to_base()` (stack overflow on deep chains, exponential on diamonds).
-- Lock creation has a check-then-create race. The undo log of an area lock grows without bound until the lock is committed or rolled back (a whole-cube lock no longer keeps one, see Done).
-- `sum_consolidated` allocates O(blocks x cells) per query, and `with_dimension_copy` clones the whole dimension on every element edit.
-- Cube creation does not reject duplicate or foreign dimension ids. System and attribute cubes and dimensions can be deleted through the generic endpoints.
-- Dockerfile: floating `rust:1-slim`, unchecked trunk download, runs as root, no `.dockerignore`, no HEALTHCHECK.
-- `main.rs`: a bad `FLUXOLAP_PORT` silently falls back to 7777, and a registry load error starts empty and later overwrites the data. Its one lock acquisition still uses `.expect` (see lock poisoning under Done).
-- CI only runs on release tags, so the roughly 215 tests never run on push or PR.
-
-## Suggested order if fixes are wanted
-
-1. **CI**: add a push/PR workflow running `cargo test --workspace` and clippy.
-2. **Metrics**: replace the `in_flight` counter with a drop guard.
-3. **Import hardening**: size limits and structural validation after deserialize.
-4. **Robustness (larger)**: use `spawn_blocking` for heavy work, and make `level` and `expand_to_base` iterative.
-5. **Dockerfile**: pin versions, add a non-root user and `.dockerignore`.
+A limit for the undo log, then the dimension clone.
 
 ## Verification once fixes are made
 
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 
 ## Done
+
+Fixed on 2026-12-28, each with a test unless noted:
+
+- **Added cells lost by a save**: a batch with `"mode": "add"` marked the database dirty before it wrote, so a save in between took the mark and later saves skipped the rest. Marked after the write now. The batch is also written in one go (`Storage::add_and_record_many`: 200,000 cells about 100 instead of 312 ms, and no reader sees half of it).
+- **Shutdown held up by a client**: the server waited for every open response before it saved. Now 5 seconds at most (`FLUXOLAP_SHUTDOWN_WAIT`). The setting has a test; the shutdown itself was tried with a client that stopped reading an export (saved and gone after 5.3 seconds, before: still running after 15 with nothing saved).
+- **Rollback**: it no longer restores cells of elements deleted meanwhile (`Storage::forget_elements` cleans the undo logs too), and `DELETE .../cells` under an area lock can be rolled back like `cells/clear`.
+- **Half-done changes**: a dimension whose attribute cube's name is taken is not created or renamed at all (409 before the first change).
+- **Cells of a base element that gets children** are deleted, except in attribute cubes. They were hidden: not in any total, but counted, exported, and back when the children were removed.
+- **Rename and delete against saving**: renaming a database marks it dirty, so a registry rebuilt from the files has the new name; deleting one waits for its running save, which would have left the file behind.
+- **Numbers beyond the range of a double** are refused (422) in `add`, splash and slice copies instead of being stored as infinity and read as `null`. A total of stored values can still be beyond it.
+- **Requests from other web sites** are refused by `Origin`, and by `Host` against DNS rebinding (`FLUXOLAP_ALLOWED_HOSTS`): an import, a save or a lock's commit needed no permission from the server before. `guard.rs`.
+- **Reads of newly written cells**: they were copied for every read. Read in place now, 1.9 million uncompacted cells: one total 113 -> 1.5 ms, the first 1,000 cells 40 -> under 0.1 ms. A save compacts a cube with 50,000 of them or more (at least 2 % of the cube), and `POST .../cubes/{cube}/compact` does it on request.
+- **Clearing a large area** without area locks drops or rewrites the data instead of marking each cell (2.2 million cells: 1.8 s and 1 GB more memory before; under a millisecond for the whole cube now).
+- **`"consolidate": false`** in `cells/query` and `cells/export` reads what is stored at consolidated elements, the counterpart of `"splash": false`.
+- **Every handler that touches a database runs on a blocking thread** (`respond`, `error.rs`), also the light ones: they wait for locks that heavy requests hold, and with all answering threads waiting the server answered nothing.
+- **Smaller**: moving many elements in one batch is linear (20,000: 305 -> 13 ms); listing locks doesn't copy their undo logs; a save writes straight into the compressor; example files already imported are not loaded again at the start (the last three without a test of their own).
+
+- **What the engine provisions is protected**: the REST API refuses (409, `cube_undeletable`, `dimension_undeletable`) to delete the attribute cube and attribute dimension of an existing dimension and the system dimension, and to rename them (`cube_unrenamable`, `dimension_unrenamable`): they are found by their names. They still go and are renamed with their dimension. A client's own cubes of type attribute or system are not protected. In `provision` (`destroy_cube`, `rename_cube`), so an embedding application that provisions by itself is not affected. Test: `api.rs`.
+- **Dockerfile**: Rust version pinned, on the Debian release the image runs on (`rust:1-slim` had moved to a newer one: built against glibc 2.41, run with 2.36); checksum for trunk; user 10001 instead of root; health check; `.dockerignore`. **Existing data folders belong to root** and have to be given to that user, or the container run with `--user` (README). The server checks at its start that it can write to the data directory; it noticed only when saving. Built and tried by hand.
+- **Import validation**: an uploaded database file (`import_database_bytes`) is checked before anything uses it (`validate_database_file`): hierarchies without cycles and with both directions of every edge, unique names and ids, cubes with existing dimensions, every stored cell decodes in order, locks that fit their cube; cells of missing elements are removed. It may decompress to 1 GiB plus 100 times its size (real databases: 7 to 30 times). The number of deleted cells in a file is compared with their paths; a made-up one looped up to 2^64 times without reading a byte. Files of the data directory and `FLUXOLAP_EXAMPLES` are trusted as before. Tests: `state::import_tests` (every byte of a file damaged in four ways: refused, or a database that can be read, saved and compacted), `cold::tests::what_validate_accepts_can_be_read`, `api.rs`. 267 real databases of up to 134 MB are all accepted, in up to 2.6 s.
+- **Hierarchy walks without recursion**: `level` and `expand_to_base` keep a stack of their own, so a chain of 200,000 elements no longer overflows the thread's, and visit each consolidated element once, so nested diamonds are no longer exponential. `expand_to_base` gives a leaf once per consolidated parent, not once per path, with the same sum. `Dimension::levels` computes the levels of many elements together. Compared with the recursive ones on 9 million elements of those databases: same levels, weights and order. Tests: `dimension::tests`.
+- **Large consolidated reads** (`sum_consolidated`): a scan of the cold tier made one accumulator per block of 128 rows, for an area read an array as large as the request. `ColdRun::par_fold` now keeps one per run of blocks a worker gets, as the hot tier did. 3 million cells, 20 threads: 200,000 requested totals 831 -> about 180 ms, 800,000 4.0 -> 0.9 s, up to 1,000 unchanged. Measure with `cargo run --release -p xtask -- readbench`.
+- **`in_flight` metric leak**: counted down by a drop guard, so a client that disconnects no longer leaves its request counted. Test: `stats::tests::a_request_dropped_before_its_answer_is_no_longer_in_flight`.
+- **Lock creation race**: `Storage::create_lock` checks for an overlap itself, under the partition lock it creates the lock with, and answers `Err(LockOverlap)`; callers no longer check first. Test: `concurrent_overlapping_locks_are_granted_once`.
+- **Duplicate dimensions of a cube** are refused (`DomainError::DuplicateDimension`, 422). Dimensions of another database already were. Tests: `cube::tests::rejects_a_dimension_given_twice`, `api.rs`.
+- **Server start**: an invalid `FLUXOLAP_PORT` or an unusable data directory stops the server with an error. Before, it listened on 7777, or ran without persistence and still logged "saved state" at the end. A failed save at shutdown exits with status 1. (A registry that can't be read is rebuilt from the database files since an earlier fix.) Test for the port; the data directory was tried by hand.
+- **CI**: `.github/workflows/ci.yml` runs the tests and clippy on pushes to master and on pull requests; releases ran clippy only.
 
 Fixed on 2026-10-29, each with regression tests (`cargo test --workspace` and the clippy gate pass):
 

@@ -7,13 +7,14 @@
 //! request). An error names the failing item's `index`.
 
 use crate::dto::{ElementClearQuery, ElementDeleteBatch, ElementDto, ElementList, ElementPatch, ElementQuery, ElementType, ElementUpdateBatch, ElementWrite, ElementWriteBatch};
-use crate::error::{ApiError, ApiResult, Json, Path, Query};
+use crate::error::{ApiError, ApiResult, Json, Path, Query, respond};
 use crate::resolve::{self, database, dimension_id, element_id, element_ref, Db};
+use axum::response::Response;
 use axum::extract::State;
 use axum::http::StatusCode;
 use fluxolap_domain::dimension::{Dimension, DimensionTable};
 use fluxolap_domain::{DimensionId, ElementId};
-use fluxolap_engine::{ops, AppState};
+use fluxolap_engine::{ops, provision, AppState};
 use std::collections::HashSet;
 
 fn element_error(e: fluxolap_domain::DomainError) -> ApiError {
@@ -21,13 +22,16 @@ fn element_error(e: fluxolap_domain::DomainError) -> ApiError {
 }
 
 /// Runs `f` on a copy of the dimension and stores the copy only if `f`
-/// succeeds, then returns `f`'s elements as DTOs.
+/// succeeds, then returns `f`'s elements as DTOs. The cells of base elements
+/// that became consolidated are removed (`provision::forget_newly_consolidated`).
 fn with_dimension_copy(db: &Db, dim: u32, f: impl FnOnce(&mut Dimension) -> ApiResult<Vec<ElementId>>) -> ApiResult<Vec<ElementDto>> {
     let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     let mut work = dimensions.get(dim_id).expect("just found").clone();
+    let consolidated = work.consolidated();
     let ids = f(&mut work)?;
-    let items = ids.iter().map(|&id| ElementDto::new(&work, id)).collect();
+    let items = ElementDto::list(&work, &ids);
+    provision::forget_newly_consolidated(&db.loaded, db.id, dim_id, &work, &consolidated);
     *dimensions.get_mut(dim_id).expect("just found") = work;
     drop(dimensions);
     db.loaded.mark_dirty();
@@ -69,6 +73,7 @@ fn write_batch(dim: &mut Dimension, items: &[ElementWrite], upsert: bool) -> Api
     Ok(ids)
 }
 
+/// Everything but the new position: the caller moves the elements of a request together (`Dimension::move_elements`).
 fn apply_patch(dim: &mut Dimension, id: ElementId, patch: &ElementPatch) -> ApiResult<()> {
     if let Some(name) = &patch.name {
         dim.rename_element(id, name).map_err(element_error)?;
@@ -90,9 +95,6 @@ fn apply_patch(dim: &mut Dimension, id: ElementId, patch: &ElementPatch) -> ApiR
             _ => dim.change_element_type(id, elem_type.raw()).map_err(element_error)?,
         }
     }
-    if let Some(position) = patch.position {
-        dim.move_element(id, position).map_err(element_error)?;
-    }
     Ok(())
 }
 
@@ -100,19 +102,10 @@ fn apply_patch(dim: &mut Dimension, id: ElementId, patch: &ElementPatch) -> ApiR
 /// uses the dimension, so no cell is left pointing at a deleted element --
 /// matched exactly on the stored element, consolidated ones included: an
 /// attribute cube stores values on consolidated elements too (this used to
-/// clear only the leaves). The files promise it (`FILE_CELLS_CHECKED` in the
-/// engine).
+/// clear only the leaves). Undo logs of locks lose them as well. The files
+/// promise it (`FILE_CELLS_CHECKED` in the engine).
 fn delete_elements(db: &Db, dimensions: &mut DimensionTable, dim_id: DimensionId, ids: &[ElementId]) {
-    let doomed: std::collections::HashSet<ElementId> = ids.iter().copied().collect();
-    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
-    for (cube_id, cube) in cubes.list_in_database(db.id) {
-        for d in (0..cube.dimensions.len()).filter(|&d| cube.dimensions[d] == dim_id) {
-            let mut area = vec![None; cube.dimensions.len()];
-            area[d] = Some(doomed.clone());
-            db.loaded.storage.clear_area(cube_id, &area);
-        }
-    }
-    drop(cubes);
+    provision::forget_elements(&db.loaded, db.id, dim_id, &ids.iter().copied().collect());
     dimensions.get_mut(dim_id).expect("caller resolved it").destroy_elements(ids).expect("ids were resolved");
 }
 
@@ -124,21 +117,25 @@ fn delete_elements(db: &Db, dimensions: &mut DimensionTable, dim_id: DimensionId
 #[utoipa::path(get, path = "/api/v1/databases/{db}/dimensions/{dim}/elements", tag = "elements",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id"), ElementQuery),
     responses((status = 200, body = ElementList), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
-pub async fn list(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Query(q): Query<ElementQuery>) -> ApiResult<axum::Json<ElementList>> {
-    let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
-    let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
-    let mut ids: Vec<(u32, ElementId)> = dim
-        .list_elements()
-        .filter(|(_, el)| q.name.as_ref().is_none_or(|n| *n == el.name))
-        .filter(|(_, el)| q.elem_type.is_none_or(|t| t == el.elem_type.into()))
-        .filter(|&(id, _)| !q.roots || dim.parents_of(id).is_empty())
-        .map(|(id, el)| (el.position, id))
-        .collect();
-    ids.sort_unstable_by_key(|&(position, _)| position);
-    let total = ids.len();
-    let items = ids.into_iter().skip(q.offset).take(q.limit.unwrap_or(usize::MAX)).map(|(_, id)| ElementDto::new(dim, id)).collect();
-    Ok(axum::Json(ElementList { items, total }))
+pub async fn list(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Query(q): Query<ElementQuery>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
+        let mut ids: Vec<(u32, ElementId)> = dim
+            .list_elements()
+            .filter(|(_, el)| q.name.as_ref().is_none_or(|n| *n == el.name))
+            .filter(|(_, el)| q.elem_type.is_none_or(|t| t == el.elem_type.into()))
+            .filter(|&(id, _)| !q.roots || dim.parents_of(id).is_empty())
+            .map(|(id, el)| (el.position, id))
+            .collect();
+        ids.sort_unstable_by_key(|&(position, _)| position);
+        let total = ids.len();
+        let page: Vec<ElementId> = ids.into_iter().skip(q.offset).take(q.limit.unwrap_or(usize::MAX)).map(|(_, id)| id).collect();
+        let items = ElementDto::list(dim, &page);
+        Ok(axum::Json(ElementList { items, total }))
+    })
+    .await
 }
 
 /// Creates a batch of elements. Children may name elements created
@@ -151,10 +148,13 @@ pub async fn list(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32
         (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
     ))]
-pub async fn create(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementWriteBatch>) -> ApiResult<(StatusCode, axum::Json<ElementList>)> {
-    let db = database(&state, db)?;
-    let items = with_dimension_copy(&db, dim, |d| write_batch(d, &batch.items, false))?;
-    Ok((StatusCode::CREATED, axum::Json(ElementList { total: items.len(), items })))
+pub async fn create(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementWriteBatch>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let items = with_dimension_copy(&db, dim, |d| write_batch(d, &batch.items, false))?;
+        Ok((StatusCode::CREATED, axum::Json(ElementList { total: items.len(), items })))
+    })
+    .await
 }
 
 /// Creates-or-updates a batch of elements by name -- idempotent, for
@@ -168,10 +168,13 @@ pub async fn create(State(state): State<AppState>, Path((db, dim)): Path<(u32, u
         (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
     ))]
-pub async fn upsert(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementWriteBatch>) -> ApiResult<axum::Json<ElementList>> {
-    let db = database(&state, db)?;
-    let items = with_dimension_copy(&db, dim, |d| write_batch(d, &batch.items, true))?;
-    Ok(axum::Json(ElementList { total: items.len(), items }))
+pub async fn upsert(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementWriteBatch>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let items = with_dimension_copy(&db, dim, |d| write_batch(d, &batch.items, true))?;
+        Ok(axum::Json(ElementList { total: items.len(), items }))
+    })
+    .await
 }
 
 /// Updates a batch of elements (rename, retype, move, change children),
@@ -184,19 +187,25 @@ pub async fn upsert(State(state): State<AppState>, Path((db, dim)): Path<(u32, u
         (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
     ))]
-pub async fn update_many(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementUpdateBatch>) -> ApiResult<axum::Json<ElementList>> {
-    let db = database(&state, db)?;
-    let items = with_dimension_copy(&db, dim, |d| {
-        let mut ids = Vec::with_capacity(batch.items.len());
-        for (i, update) in batch.items.into_iter().enumerate() {
-            let (r, patch) = update.split();
-            let id = element_ref(d, &r).map_err(|e| e.at(i))?;
-            apply_patch(d, id, &patch).map_err(|e| e.at(i))?;
-            ids.push(id);
-        }
-        Ok(ids)
-    })?;
-    Ok(axum::Json(ElementList { total: items.len(), items }))
+pub async fn update_many(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementUpdateBatch>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let items = with_dimension_copy(&db, dim, |d| {
+            let mut ids = Vec::with_capacity(batch.items.len());
+            let mut moves = Vec::new();
+            for (i, update) in batch.items.into_iter().enumerate() {
+                let (r, patch) = update.split();
+                let id = element_ref(d, &r).map_err(|e| e.at(i))?;
+                apply_patch(d, id, &patch).map_err(|e| e.at(i))?;
+                moves.extend(patch.position.map(|position| (id, position)));
+                ids.push(id);
+            }
+            d.move_elements(&moves).map_err(element_error)?;
+            Ok(ids)
+        })?;
+        Ok(axum::Json(ElementList { total: items.len(), items }))
+    })
+    .await
 }
 
 /// Deletes a batch of elements, clearing the cells of the leaf ones.
@@ -204,23 +213,26 @@ pub async fn update_many(State(state): State<AppState>, Path((db, dim)): Path<(u
 #[utoipa::path(post, path = "/api/v1/databases/{db}/dimensions/{dim}/elements/delete", tag = "elements",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id")), request_body = ElementDeleteBatch,
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
-pub async fn delete_many(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementDeleteBatch>) -> ApiResult<StatusCode> {
-    let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
-    let dim_id = dimension_id(&dimensions, db.id, dim)?;
-    let dim = dimensions.get(dim_id).expect("just found");
-    let mut seen = HashSet::new();
-    let mut ids = Vec::with_capacity(batch.items.len());
-    for (i, r) in batch.items.iter().enumerate() {
-        let id = element_ref(dim, r).map_err(|e| e.at(i))?;
-        if seen.insert(id) {
-            ids.push(id);
+pub async fn delete_many(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Json(batch): Json<ElementDeleteBatch>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+        let dim_id = dimension_id(&dimensions, db.id, dim)?;
+        let dim = dimensions.get(dim_id).expect("just found");
+        let mut seen = HashSet::new();
+        let mut ids = Vec::with_capacity(batch.items.len());
+        for (i, r) in batch.items.iter().enumerate() {
+            let id = element_ref(dim, r).map_err(|e| e.at(i))?;
+            if seen.insert(id) {
+                ids.push(id);
+            }
         }
-    }
-    delete_elements(&db, &mut dimensions, dim_id, &ids);
-    drop(dimensions);
-    db.loaded.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+        delete_elements(&db, &mut dimensions, dim_id, &ids);
+        drop(dimensions);
+        db.loaded.mark_dirty();
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Deletes every element of the dimension (`all=true` required) and
@@ -232,22 +244,25 @@ pub async fn delete_many(State(state): State<AppState>, Path((db, dim)): Path<(u
         (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
     ))]
-pub async fn clear(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Query(q): Query<ElementClearQuery>) -> ApiResult<StatusCode> {
-    if !q.all {
-        return Err(ApiError::unprocessable("deleting every element needs `all=true`; use POST .../elements/delete for some"));
-    }
-    let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
-    let dim_id = dimension_id(&dimensions, db.id, dim)?;
-    dimensions.get_mut(dim_id).expect("just found").clear(None);
-    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
-    for (cube_id, _) in cubes.list_in_database(db.id).filter(|(_, c)| c.dimensions.contains(&dim_id)) {
-        db.loaded.storage.clear_cube(cube_id);
-    }
-    drop(cubes);
-    drop(dimensions);
-    db.loaded.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+pub async fn clear(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)>, Query(q): Query<ElementClearQuery>) -> ApiResult<Response> {
+    respond(move || {
+        if !q.all {
+            return Err(ApiError::unprocessable("deleting every element needs `all=true`; use POST .../elements/delete for some"));
+        }
+        let db = database(&state, db)?;
+        let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+        let dim_id = dimension_id(&dimensions, db.id, dim)?;
+        dimensions.get_mut(dim_id).expect("just found").clear(None);
+        let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+        for (cube_id, _) in cubes.list_in_database(db.id).filter(|(_, c)| c.dimensions.contains(&dim_id)) {
+            db.loaded.storage.reset_cube(cube_id);
+        }
+        drop(cubes);
+        drop(dimensions);
+        db.loaded.mark_dirty();
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -258,11 +273,14 @@ pub async fn clear(State(state): State<AppState>, Path((db, dim)): Path<(u32, u3
 #[utoipa::path(get, path = "/api/v1/databases/{db}/dimensions/{dim}/elements/{el}", tag = "elements",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id"), ("el" = u32, Path, description = "Element id")),
     responses((status = 200, body = ElementDto), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
-pub async fn get(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<axum::Json<ElementDto>> {
-    let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
-    let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
-    Ok(axum::Json(ElementDto::new(dim, element_id(dim, el)?)))
+pub async fn get(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+        let dim = dimensions.get(dimension_id(&dimensions, db.id, dim)?).expect("just found");
+        Ok(axum::Json(ElementDto::new(dim, element_id(dim, el)?)))
+    })
+    .await
 }
 
 /// Updates one element.
@@ -275,27 +293,36 @@ pub async fn get(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, 
         (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json"),
     ))]
-pub async fn update(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>, Json(patch): Json<ElementPatch>) -> ApiResult<axum::Json<ElementDto>> {
-    let db = database(&state, db)?;
-    let mut items = with_dimension_copy(&db, dim, |d| {
-        let id = element_id(d, el)?;
-        apply_patch(d, id, &patch)?;
-        Ok(vec![id])
-    })?;
-    Ok(axum::Json(items.pop().expect("one element")))
+pub async fn update(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>, Json(patch): Json<ElementPatch>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let mut items = with_dimension_copy(&db, dim, |d| {
+            let id = element_id(d, el)?;
+            apply_patch(d, id, &patch)?;
+            if let Some(position) = patch.position {
+                d.move_element(id, position).map_err(element_error)?;
+            }
+            Ok(vec![id])
+        })?;
+        Ok(axum::Json(items.pop().expect("one element")))
+    })
+    .await
 }
 
 /// Deletes one element, clearing its cells if it's a leaf.
 #[utoipa::path(delete, path = "/api/v1/databases/{db}/dimensions/{dim}/elements/{el}", tag = "elements",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id"), ("el" = u32, Path, description = "Element id")),
     responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
-pub async fn delete(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<StatusCode> {
-    let db = database(&state, db)?;
-    let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
-    let dim_id = dimension_id(&dimensions, db.id, dim)?;
-    let id = element_id(dimensions.get(dim_id).expect("just found"), el)?;
-    delete_elements(&db, &mut dimensions, dim_id, &[id]);
-    drop(dimensions);
-    db.loaded.mark_dirty();
-    Ok(StatusCode::NO_CONTENT)
+pub async fn delete(State(state): State<AppState>, Path((db, dim, el)): Path<(u32, u32, u32)>) -> ApiResult<Response> {
+    respond(move || {
+        let db = database(&state, db)?;
+        let mut dimensions = db.loaded.dimensions.write().unwrap_or_else(fluxolap_storage::unpoison);
+        let dim_id = dimension_id(&dimensions, db.id, dim)?;
+        let id = element_id(dimensions.get(dim_id).expect("just found"), el)?;
+        delete_elements(&db, &mut dimensions, dim_id, &[id]);
+        drop(dimensions);
+        db.loaded.mark_dirty();
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }

@@ -470,6 +470,15 @@ pub struct ElementDto {
 #[cfg(feature = "convert")]
 impl ElementDto {
     pub fn new(dim: &Dimension, id: ElementId) -> Self {
+        Self::with_level(dim, id, dim.level(id))
+    }
+
+    /// `new` for many elements, computing their levels together.
+    pub fn list(dim: &Dimension, ids: &[ElementId]) -> Vec<Self> {
+        ids.iter().zip(dim.levels(ids.iter().copied())).map(|(&id, level)| Self::with_level(dim, id, level)).collect()
+    }
+
+    fn with_level(dim: &Dimension, id: ElementId, level: u32) -> Self {
         let el = dim.get_element(id).expect("element exists");
         let wire_id = |eid: ElementId| dim.get_element(eid).map_or(0, |e| e.wire_id);
         Self {
@@ -477,7 +486,7 @@ impl ElementDto {
             name: el.name.clone(),
             elem_type: el.elem_type.into(),
             position: el.position,
-            level: dim.level(id),
+            level,
             parents: dim.parents_of(id).iter().map(|&p| wire_id(p)).collect(),
             children: dim.children_of(id).iter().map(|&(c, weight)| ChildDto { id: wire_id(c), weight }).collect(),
         }
@@ -750,13 +759,17 @@ pub struct CellExportQuery {
 /// list per dimension: the stored cells whose element in every dimension is
 /// in its list, where a consolidated element stands for its base elements
 /// and an empty list for all of the dimension's base elements.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CellStreamQuery {
     pub area: Option<Vec<Vec<Ref>>>,
     /// Only numeric or only string cells.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<CellKind>,
+    /// `false`: the elements of `area` as they are, a consolidated one for
+    /// itself (not its base elements) and an empty list for all elements.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub consolidate: bool,
 }
 
 /// A read of many cells: either explicit `paths`, or an `area` (one list
@@ -772,6 +785,11 @@ pub struct CellQuery {
     /// servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_empty: bool,
+    /// `false` reads the value stored at each path itself, also at a
+    /// consolidated coordinate, instead of the sum of its base cells: the
+    /// attributes of consolidated elements in an attribute cube.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub consolidate: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
