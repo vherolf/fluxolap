@@ -787,10 +787,14 @@ impl AppState {
     /// like [`Self::import_database_file`], except that an existing
     /// database with the file's name is an error (`DATABASE_NAME_IN_USE`)
     /// rather than a silent skip. Bytes that aren't a database file are
-    /// `ILLEGAL_PARAMETER_VALUE`.
+    /// `ILLEGAL_PARAMETER_VALUE`, and so are damaged ones: unlike a file of
+    /// our own, these can come from anybody, so nothing in them is believed
+    /// (`validate_database_file`), and they may decompress to
+    /// `import_limit` bytes at most.
     pub fn import_database_bytes(&self, bytes: &[u8]) -> Result<DatabaseId, FluxolapError> {
-        let file = load_database_file(bytes)
-            .map_err(|e| FluxolapError::new(ErrorCode::ILLEGAL_PARAMETER_VALUE, "invalid database file", format!("not a fluxolap database file: {e}")))?;
+        let invalid = |detail: String| FluxolapError::new(ErrorCode::ILLEGAL_PARAMETER_VALUE, "invalid database file", detail);
+        let mut file = load_database_file_up_to(bytes, import_limit(bytes.len())).map_err(|e| invalid(format!("not a fluxolap database file: {e}")))?;
+        validate_database_file(&mut file).map_err(|e| invalid(format!("damaged fluxolap database file: {e}")))?;
         self.import_parts(file)
     }
 
@@ -852,26 +856,59 @@ fn save_database_file<W: std::io::Write>(file: &DatabaseFile, writer: W) -> Resu
 /// time unknown; one that ends after the cubes' times (written before the
 /// dimensions' existed) with the dimensions' times unknown.
 fn load_database_file<R: std::io::Read>(reader: R) -> Result<DatabaseFile, Box<dyn std::error::Error>> {
-    let mut reader = std::io::BufReader::with_capacity(256 * 1024, zstd::Decoder::new(reader)?);
-    let mut file: DatabaseFile = bincode::deserialize_from(&mut reader)?;
-    if let Ok(modified) = bincode::deserialize_from::<_, HashMap<CubeId, u64>>(&mut reader) {
+    load_database_file_up_to(reader, u64::MAX)
+}
+
+/// `load_database_file` for at most `limit` decompressed bytes. Told to bincode as well: it
+/// allocates a text or a cold stream by the length the file claims, before reading any of it.
+fn load_database_file_up_to<R: std::io::Read>(reader: R, limit: u64) -> Result<DatabaseFile, Box<dyn std::error::Error>> {
+    use bincode::Options;
+    use std::io::Read;
+    // The format of `bincode::deserialize_from`, with a limit.
+    let format = bincode::DefaultOptions::new().with_fixint_encoding().allow_trailing_bytes().with_limit(limit);
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, zstd::Decoder::new(reader)?.take(limit));
+    let mut file: DatabaseFile = format.deserialize_from(&mut reader)?;
+    if let Ok(modified) = format.deserialize_from::<_, HashMap<CubeId, u64>>(&mut reader) {
         for (id, unix_seconds) in modified {
             if let Some(partition) = file.2.get_mut(&id) {
                 partition.set_modified(unix_seconds);
             }
         }
-        if let Ok(modified) = bincode::deserialize_from::<_, HashMap<DimensionId, u64>>(&mut reader) {
+        if let Ok(modified) = format.deserialize_from::<_, HashMap<DimensionId, u64>>(&mut reader) {
             for (id, unix_seconds) in modified {
                 if let Some(dim) = file.1.dimensions.get_mut(id) {
                     dim.set_modified(unix_seconds);
                 }
             }
-            if let Ok(flags) = bincode::deserialize_from::<_, u32>(&mut reader) {
+            if let Ok(flags) = format.deserialize_from::<_, u32>(&mut reader) {
                 file.1.cells_checked = flags & FILE_CELLS_CHECKED != 0;
             }
         }
     }
     Ok(file)
+}
+
+/// How many bytes an uploaded file of `compressed` bytes may decompress to: 1 GiB, and 100 for
+/// each of its own. Real databases have 7 to 30; one filled evenly by a splash has far more, hence
+/// the first part. A larger one can still be put into the data directory or `FLUXOLAP_EXAMPLES`.
+fn import_limit(compressed: usize) -> u64 {
+    (1 << 30) + 100 * compressed as u64
+}
+
+/// Whether a file that isn't necessarily ours holds a database everything else can work with:
+/// the rest of the engine relies on what only its own methods guarantee, up to endless loops and
+/// panics otherwise. Also makes the load look for cells of missing elements (`repair`).
+fn validate_database_file((_, snapshot, storage): &mut DatabaseFile) -> Result<(), String> {
+    snapshot.dimensions.validate()?;
+    snapshot.cubes.validate(&snapshot.dimensions)?;
+    // Data without a cube is unreachable.
+    storage.retain(|&id, _| snapshot.cubes.get(id).is_some());
+    for (&id, partition) in storage.iter_mut() {
+        let cube = snapshot.cubes.get(id).expect("just retained");
+        partition.validate(cube.dimensions.len()).map_err(|e| format!("cube '{}': {e}", cube.name))?;
+    }
+    snapshot.cells_checked = false;
+    Ok(())
 }
 
 fn save_compressed<T: serde::Serialize>(value: &T, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -968,5 +1005,118 @@ mod write_atomically_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old complete content");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the temporary file is removed");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use fluxolap_domain::ElementId;
+    use fluxolap_storage::CellValue;
+
+    /// A small database's file, decompressed: a hierarchy, a compacted cube with later changes on top, and a lock.
+    fn sample() -> Vec<u8> {
+        let state = AppState::new();
+        let id = state.databases.write().unwrap().create("Sample", 0).unwrap();
+        let loaded = {
+            let databases = state.databases.read().unwrap();
+            state.resolve_loaded(&databases, id).unwrap()
+        };
+        {
+            let mut dimensions = loaded.dimensions.write().unwrap();
+            let mut elements: Vec<Vec<ElementId>> = Vec::new();
+            let dims = ["Region", "Month"].map(|name| {
+                let dim_id = dimensions.create(id, name, 0).unwrap();
+                let dim = dimensions.get_mut(dim_id).unwrap();
+                let ids: Vec<ElementId> = (0..6).map(|i| dim.create_element(&format!("{name}{i}"), 1).unwrap()).collect();
+                dim.add_children(ids[0], &[(ids[1], 1.0), (ids[2], 1.0)]).unwrap();
+                dim.add_children(ids[1], &[(ids[3], 1.0), (ids[4], -1.0)]).unwrap();
+                elements.push(ids);
+                dim_id
+            });
+            let cube = loaded.cubes.write().unwrap().create(id, "Cube", dims.to_vec(), 0).unwrap();
+            loaded.storage.cube_created(cube, 2);
+            for &a in &elements[0][2..] {
+                for &b in &elements[1][2..] {
+                    loaded.storage.set(cube, vec![a, b], CellValue::Numeric(1.5));
+                }
+            }
+            loaded.storage.set(cube, vec![elements[0][3], elements[1][3]], CellValue::String("note".into()));
+            loaded.storage.shrink_cube(cube);
+            let area = std::collections::HashSet::from([elements[0][2]]);
+            let area = vec![area, std::collections::HashSet::from([elements[1][2]])];
+            loaded.storage.create_lock(cube, false, vec![vec![elements[0][2]], vec![elements[1][2]]], area).unwrap();
+            loaded.storage.record_and_set(cube, vec![elements[0][2], elements[1][2]], CellValue::Numeric(7.0));
+            loaded.storage.record_and_set(cube, vec![elements[0][4], elements[1][4]], CellValue::Numeric(0.0));
+        }
+        loaded.mark_dirty();
+        zstd::decode_all(state.export_database_bytes(id).unwrap().as_slice()).unwrap()
+    }
+
+    fn import(bytes: &[u8]) -> Result<Arc<LoadedDatabase>, FluxolapError> {
+        let state = AppState::new();
+        let id = state.import_database_bytes(&zstd::encode_all(bytes, 1).unwrap())?;
+        let loaded = state.loaded.read().unwrap()[&id].clone();
+        // What was let in can also be exported, i.e. saved.
+        state.export_database_bytes(id).unwrap();
+        Ok(loaded)
+    }
+
+    /// Reads everything there is.
+    fn read_all(loaded: &LoadedDatabase) -> usize {
+        let dimensions = loaded.dimensions.read().unwrap();
+        for (_, dim) in dimensions.iter() {
+            let ids: Vec<ElementId> = dim.list_elements().map(|(id, _)| id).collect();
+            dim.levels(ids.iter().copied());
+            ids.iter().for_each(|&id| drop(dim.expand_to_base(id)));
+        }
+        let mut cells = 0;
+        for (id, cube) in loaded.cubes.read().unwrap().iter() {
+            let paths: Vec<Vec<ElementId>> = loaded.storage.iter_cube(id).into_iter().map(|(path, _)| path.to_vec()).collect();
+            assert_eq!(paths.len(), loaded.storage.filled_count(id));
+            cells += crate::ops::read_cells(&dimensions, &loaded.storage, id, cube, &paths).len();
+            loaded.storage.shrink_cube(id);
+        }
+        cells
+    }
+
+    #[test]
+    fn an_undamaged_file_is_imported() {
+        assert_eq!(read_all(&import(&sample()).unwrap()), 15);
+    }
+
+    /// Whatever byte of a file is wrong, the import refuses it or gets a database that can be
+    /// read, saved and compacted: never a panic, an endless loop or an allocation by a length the file made up.
+    #[test]
+    fn a_damaged_file_is_refused_or_harmless() {
+        let good = sample();
+        let mut refused = 0;
+        for at in 0..good.len() {
+            for flip in [1u8, 2, 0x80, 0xff] {
+                let mut bytes = good.clone();
+                bytes[at] ^= flip;
+                match import(&bytes) {
+                    Ok(loaded) => drop(read_all(&loaded)),
+                    Err(e) => {
+                        assert_ne!(e.code, ErrorCode::INTERNAL, "{e}");
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused > good.len(), "{refused} of {}", 4 * good.len());
+    }
+
+    #[test]
+    fn a_file_that_decompresses_beyond_the_limit_is_refused() {
+        let good = sample();
+        let packed = zstd::encode_all(good.as_slice(), 1).unwrap();
+        assert!(load_database_file_up_to(packed.as_slice(), good.len() as u64).is_ok());
+        assert!(load_database_file_up_to(packed.as_slice(), good.len() as u64 / 2).is_err());
+        // The file's first value is the length of the database's name.
+        let mut endless_name = good;
+        endless_name[..8].copy_from_slice(&(1u64 << 60).to_le_bytes());
+        assert!(import(&endless_name).is_err());
+        assert_eq!(import_limit(10), (1 << 30) + 1000);
     }
 }

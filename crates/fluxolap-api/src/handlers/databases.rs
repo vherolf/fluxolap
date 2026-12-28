@@ -124,7 +124,9 @@ pub struct DatabaseFile(#[allow(dead_code)] Vec<u8>);
         (status = 422, body = crate::error::Problem, content_type = "application/problem+json", description = "Not a fluxolap database file"),
     ))]
 pub async fn import(State(state): State<AppState>, body: axum::body::Bytes) -> ApiResult<impl IntoResponse> {
-    let id = state.import_database_bytes(&body)?;
+    // Every cell is decoded and checked: not on a thread that answers other requests.
+    let importing = state.clone();
+    let id = tokio::task::spawn_blocking(move || importing.import_database_bytes(&body)).await.map_err(internal)??;
     let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
     let location = format!("{PREFIX}/databases/{}", dto.id);

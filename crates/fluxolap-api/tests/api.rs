@@ -343,6 +343,12 @@ async fn a_database_exports_and_imports_as_a_file() {
     assert_eq!(problem(r).await["code"], "database_name_in_use");
 
     assert_eq!(api.delete("/databases/0").await.status(), StatusCode::NO_CONTENT);
+    // A damaged file is refused, and leaves no database behind.
+    let r = upload(file[..file.len() / 2].to_vec()).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(problem(r).await["detail"].as_str().unwrap().contains("database file"));
+    assert_eq!(api.get("/databases").await.json::<Value>().await.unwrap()["total"], 0);
+
     let r = upload(file.to_vec()).await.unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
     let location = r.headers()["location"].to_str().unwrap().trim_start_matches("/api/v1").to_string();

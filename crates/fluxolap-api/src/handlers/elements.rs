@@ -27,7 +27,7 @@ fn with_dimension_copy(db: &Db, dim: u32, f: impl FnOnce(&mut Dimension) -> ApiR
     let dim_id = dimension_id(&dimensions, db.id, dim)?;
     let mut work = dimensions.get(dim_id).expect("just found").clone();
     let ids = f(&mut work)?;
-    let items = ids.iter().map(|&id| ElementDto::new(&work, id)).collect();
+    let items = ElementDto::list(&work, &ids);
     *dimensions.get_mut(dim_id).expect("just found") = work;
     drop(dimensions);
     db.loaded.mark_dirty();
@@ -137,7 +137,8 @@ pub async fn list(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32
         .collect();
     ids.sort_unstable_by_key(|&(position, _)| position);
     let total = ids.len();
-    let items = ids.into_iter().skip(q.offset).take(q.limit.unwrap_or(usize::MAX)).map(|(_, id)| ElementDto::new(dim, id)).collect();
+    let page: Vec<ElementId> = ids.into_iter().skip(q.offset).take(q.limit.unwrap_or(usize::MAX)).map(|(_, id)| id).collect();
+    let items = ElementDto::list(dim, &page);
     Ok(axum::Json(ElementList { items, total }))
 }
 

@@ -123,6 +123,21 @@ impl CubeTable {
         self.cubes.iter().filter(move |(_, c)| c.database_id == database_id)
     }
 
+    /// Whether these cubes, read from a file with the given dimensions, have unique names and
+    /// ids and only dimensions that exist.
+    pub fn validate(&self, dimensions: &crate::dimension::DimensionTable) -> Result<(), String> {
+        let (mut wire_ids, mut names) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for cube in self.cubes.values() {
+            if cube.name.is_empty() || !names.insert(cube.name.as_str()) || !wire_ids.insert(cube.wire_id) || cube.wire_id >= self.next_wire_id {
+                return Err(format!("cube '{}' has an invalid or duplicate name or id", cube.name));
+            }
+            if cube.dimensions.is_empty() || cube.dimensions.iter().any(|&d| dimensions.get(d).is_none()) {
+                return Err(format!("cube '{}' has no dimensions or an unknown one", cube.name));
+            }
+        }
+        Ok(())
+    }
+
     /// Rewrites every entry's `database_id` to `new_database_id`. See
     /// `DimensionTable::retarget_database_id`'s doc comment -- same
     /// reasoning, needed for the same import step.

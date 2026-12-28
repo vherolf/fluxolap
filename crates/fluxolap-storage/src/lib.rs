@@ -190,6 +190,11 @@ impl<T> ColumnarRows<T> {
         Self { dim_columns: (0..n_dims).map(|_| Vec::new()).collect(), values: Vec::new() }
     }
 
+    /// Every column as long as the values, one per dimension (none yet in a table without rows).
+    pub(crate) fn is_regular(&self, n_dims: usize) -> bool {
+        (self.dim_columns.len() == n_dims || (self.dim_columns.is_empty() && self.values.is_empty())) && self.dim_columns.iter().all(|c| c.len() == self.values.len())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.values.len()
     }
@@ -377,6 +382,25 @@ impl CubePartition {
     /// entirely (some tests do, relying on `Storage::partition_or_create`).
     fn with_dims(n_dims: usize) -> Self {
         Self { hot: HotTier::with_dims(n_dims), cold: None, live_count: 0, count_dirty: false, modified: 0, locks: Vec::new(), next_lock_wire_id: 0 }
+    }
+
+    /// Whether this partition, read from a file, can be the data of a cube with `n_dims`
+    /// dimensions: everything that reads or writes it relies on that and may panic otherwise.
+    /// Decodes every stored cell. Doesn't check that the cells' elements exist.
+    pub fn validate(&mut self, n_dims: usize) -> Result<(), String> {
+        if !self.hot.validate(n_dims) || self.cold.as_ref().is_some_and(|cold| !cold.validate(n_dims)) {
+            return Err("its cells are damaged".to_string());
+        }
+        let mut wire_ids = HashSet::new();
+        for lock in &self.locks {
+            let area = lock.whole || (lock.raw_area.len() == n_dims && lock.overlap_leaves.len() == n_dims);
+            if !area || !wire_ids.insert(lock.wire_id) || lock.wire_id >= self.next_lock_wire_id || lock.undo_log.iter().any(|(path, _)| path.len() != n_dims) {
+                return Err(format!("its lock {} is damaged", lock.wire_id));
+            }
+        }
+        // Counted again when asked for, instead of believing the file.
+        self.count_dirty = true;
+        Ok(())
     }
 
     /// Falls back to hot's own dimension count when this partition was

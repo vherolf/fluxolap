@@ -68,7 +68,8 @@ pub async fn import(State(state): State<AppState>, Extension(dirs): Extension<Ex
     let not_found = || ApiError::new(StatusCode::NOT_FOUND, "example_not_found", format!("no example database file '{file}'"));
     let (_, path, _, _) = scan(&dirs.0).into_iter().find(|(f, ..)| *f == file).ok_or_else(not_found)?;
     let bytes = std::fs::read(&path).map_err(|_| not_found())?;
-    let id = state.import_database_bytes(&bytes)?;
+    let importing = state.clone();
+    let id = tokio::task::spawn_blocking(move || importing.import_database_bytes(&bytes)).await.map_err(crate::resolve::internal)??;
     let databases = state.databases.read().unwrap_or_else(fluxolap_storage::unpoison);
     let dto = DatabaseDto::new(databases.get(id).expect("just imported"));
     let location = format!("{PREFIX}/databases/{}", dto.id);

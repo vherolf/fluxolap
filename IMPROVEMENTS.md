@@ -6,9 +6,7 @@ fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sw
 
 ## Open (checked against the code on 2026-12-28)
 
-- **Import validation**: `POST /databases/import` checks no structure after deserializing, and a hierarchy cycle in a crafted file recurses until the process dies. The request body is limited (512 MB), the decompressed size is not. There is no authentication; CORS is off unless configured.
-- **Unbounded recursion** in `level()` and `expand_to_base()`: deep chains can overflow the stack, nested diamonds are exponential. Cycles can't be made through the API, only imported.
-- **No `spawn_blocking`** for import, database export, cell reads and writes and element writes: they run on tokio workers. Saves and the streamed cell export already use it.
+- **No `spawn_blocking`** for database export, cell reads and writes and element writes: they run on tokio workers. Saves, imports and the streamed cell export already use it.
 - **Undo log of an area lock** grows without bound until the lock is committed or rolled back.
 - **`with_dimension_copy`** clones the whole dimension on every element write.
 - **System and attribute cubes** can be deleted through the generic endpoints (and then their dimensions).
@@ -16,10 +14,9 @@ fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sw
 
 ## Suggested order
 
-1. **Import hardening**: a limit for the decompressed size and structural validation after deserialize.
-2. **Hierarchy walks**: make `level` and `expand_to_base` iterative.
-3. **Dockerfile**: pin versions, add a non-root user and `.dockerignore`.
-4. **Later**: `spawn_blocking` for the remaining heavy work, the dimension clone, a limit for the undo log.
+1. **Dockerfile**: pin versions, add a non-root user and `.dockerignore`.
+2. **System and attribute cubes**: refuse to delete them.
+3. **Later**: `spawn_blocking` for the remaining heavy work, the dimension clone, a limit for the undo log.
 
 ## Verification once fixes are made
 
@@ -29,6 +26,8 @@ fluxolap 1.0 was reviewed with Sonnet 5.5. The findings come from a read-only sw
 
 Fixed on 2026-12-28, each with a test unless noted:
 
+- **Import validation**: an uploaded database file (`import_database_bytes`) is checked before anything uses it (`validate_database_file`): hierarchies without cycles and with both directions of every edge, unique names and ids, cubes with existing dimensions, every stored cell decodes in order, locks that fit their cube; cells of missing elements are removed. It may decompress to 1 GiB plus 100 times its size (real databases: 7 to 30 times). The number of deleted cells in a file is compared with their paths; a made-up one looped up to 2^64 times without reading a byte. Files of the data directory and `FLUXOLAP_EXAMPLES` are trusted as before. Tests: `state::import_tests` (every byte of a file damaged in four ways: refused, or a database that can be read, saved and compacted), `cold::tests::what_validate_accepts_can_be_read`, `api.rs`. 267 real databases of up to 134 MB are all accepted, in up to 2.6 s.
+- **Hierarchy walks without recursion**: `level` and `expand_to_base` keep a stack of their own, so a chain of 200,000 elements no longer overflows the thread's, and visit each consolidated element once, so nested diamonds are no longer exponential. `expand_to_base` gives a leaf once per consolidated parent, not once per path, with the same sum. `Dimension::levels` computes the levels of many elements together. Compared with the recursive ones on 9 million elements of those databases: same levels, weights and order. Tests: `dimension::tests`.
 - **Large consolidated reads** (`sum_consolidated`): a scan of the cold tier made one accumulator per block of 128 rows, for an area read an array as large as the request. `ColdRun::par_fold` now keeps one per run of blocks a worker gets, as the hot tier did. 3 million cells, 20 threads: 200,000 requested totals 831 -> about 180 ms, 800,000 4.0 -> 0.9 s, up to 1,000 unchanged. Measure with `cargo run --release -p xtask -- readbench`.
 - **`in_flight` metric leak**: counted down by a drop guard, so a client that disconnects no longer leaves its request counted. Test: `stats::tests::a_request_dropped_before_its_answer_is_no_longer_in_flight`.
 - **Lock creation race**: `Storage::create_lock` checks for an overlap itself, under the partition lock it creates the lock with, and answers `Err(LockOverlap)`; callers no longer check first. Test: `concurrent_overlapping_locks_are_granted_once`.

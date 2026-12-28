@@ -470,6 +470,15 @@ pub struct ElementDto {
 #[cfg(feature = "convert")]
 impl ElementDto {
     pub fn new(dim: &Dimension, id: ElementId) -> Self {
+        Self::with_level(dim, id, dim.level(id))
+    }
+
+    /// `new` for many elements, computing their levels together.
+    pub fn list(dim: &Dimension, ids: &[ElementId]) -> Vec<Self> {
+        ids.iter().zip(dim.levels(ids.iter().copied())).map(|(&id, level)| Self::with_level(dim, id, level)).collect()
+    }
+
+    fn with_level(dim: &Dimension, id: ElementId, level: u32) -> Self {
         let el = dim.get_element(id).expect("element exists");
         let wire_id = |eid: ElementId| dim.get_element(eid).map_or(0, |e| e.wire_id);
         Self {
@@ -477,7 +486,7 @@ impl ElementDto {
             name: el.name.clone(),
             elem_type: el.elem_type.into(),
             position: el.position,
-            level: dim.level(id),
+            level,
             parents: dim.parents_of(id).iter().map(|&p| wire_id(p)).collect(),
             children: dim.children_of(id).iter().map(|&(c, weight)| ChildDto { id: wire_id(c), weight }).collect(),
         }
