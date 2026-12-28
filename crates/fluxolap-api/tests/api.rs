@@ -256,6 +256,51 @@ async fn deleting_an_element_clears_its_cells_and_dimensions_in_use_are_protecte
 }
 
 #[tokio::test]
+async fn what_the_engine_provisions_is_not_deleted_or_renamed_on_its_own() {
+    let api = Api::spawn().await;
+    let (region, cube) = api.fixture().await;
+    let id_of = |kind: &'static str, name: &'static str| {
+        let api = &api;
+        async move {
+            let list: Value = api.get(&format!("/databases/0/{kind}")).await.json().await.unwrap();
+            let id = list["items"].as_array().unwrap().iter().find(|i| i["name"] == name).unwrap_or_else(|| panic!("no {name}"))["id"].clone();
+            format!("/databases/0/{kind}/{id}")
+        }
+    };
+    let cubes = [id_of("cubes", "#_Region_").await, id_of("cubes", "#_#_DIMENSION__").await];
+    let dimensions = [id_of("dimensions", "#_DIMENSION_").await, id_of("dimensions", "#_Region_").await, id_of("dimensions", "#_#_DIMENSION__").await];
+    for (paths, delete, rename) in [(&cubes[..], "cube_undeletable", "cube_unrenamable"), (&dimensions[..], "dimension_undeletable", "dimension_unrenamable")] {
+        for path in paths {
+            let r = api.delete(path).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            assert_eq!(problem(r).await["code"], delete);
+            let r = api.patch(path, json!({"name": "Mine"})).await;
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{path}");
+            assert_eq!(problem(r).await["code"], rename);
+            assert_eq!(api.get(path).await.status(), StatusCode::OK);
+        }
+    }
+
+    // A client's own cube and dimension of these types are not the engine's.
+    let own = api.post("/databases/0/dimensions", json!({"name": "Own", "type": "attribute"})).await.json::<Value>().await.unwrap()["id"].clone();
+    for cube_type in ["attribute", "system"] {
+        let r = api.post("/databases/0/cubes", json!({"name": "Own", "type": cube_type, "dimensions": ["Own", "Region"]})).await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let id = r.json::<Value>().await.unwrap()["id"].clone();
+        assert_eq!(api.delete(&format!("/databases/0/cubes/{id}")).await.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(api.delete(&format!("/databases/0/dimensions/{own}")).await.status(), StatusCode::NO_CONTENT);
+
+    // With their dimension they are renamed and deleted.
+    assert_eq!(api.patch(&region, json!({"name": "Area"})).await.status(), StatusCode::OK);
+    assert_eq!(api.get(&cubes[0]).await.json::<Value>().await.unwrap()["name"], "#_Area_");
+    assert_eq!(api.delete(&cubes[0]).await.status(), StatusCode::CONFLICT);
+    assert_eq!(api.delete(&cube).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.delete(&region).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(api.get(&cubes[0]).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_cube_with_a_dimension_given_twice_is_refused() {
     let api = Api::spawn().await;
     api.fixture().await;

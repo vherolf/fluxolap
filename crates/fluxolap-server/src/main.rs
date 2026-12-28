@@ -1,5 +1,5 @@
 use fluxolap_engine::AppState;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Port defaults to 7777, the port OLAP clients traditionally expect.
@@ -35,6 +35,15 @@ fn listen_host() -> String {
 /// loads every registered database eagerly at startup.
 fn data_dir_path() -> Option<PathBuf> {
     std::env::var_os("FLUXOLAP_DATA_DIR").map(PathBuf::from)
+}
+
+/// Whether files can be created in the data directory, by creating one. Asked
+/// at the start: the server can read a directory it can't write to, and would
+/// notice only when it saves, with the changes lost if that is at its stop.
+fn check_writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!(".write-test.{}", std::process::id()));
+    std::fs::File::create(&probe)?;
+    std::fs::remove_file(&probe)
 }
 
 /// The web app (fluxoscope) to serve at `/ui`: `FLUXOLAP_UI_DIR` if set
@@ -149,6 +158,12 @@ async fn main() -> ExitCode {
     };
     let data_dir = data_dir_path();
 
+    if let Some(dir) = data_dir.as_deref().filter(|dir| dir.is_dir()) {
+        if let Err(e) = check_writable(dir) {
+            tracing::error!("can't write to the data directory {}: {e} -- it has to be writable for the user the server runs as (in the Docker image: 10001)", dir.display());
+            return ExitCode::FAILURE;
+        }
+    }
     let state = match &data_dir {
         Some(dir) => match AppState::load_from_dir(dir) {
             Ok(state) => {
@@ -211,7 +226,17 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::listen_port;
+    use super::{check_writable, listen_port};
+
+    #[test]
+    fn the_write_check_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("fluxolap_write_check_{}", std::process::id()));
+        assert!(check_writable(&dir).is_err(), "no such directory");
+        std::fs::create_dir_all(&dir).unwrap();
+        check_writable(&dir).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_port_that_is_none_is_an_error_not_the_default() {

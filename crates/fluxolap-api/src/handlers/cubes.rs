@@ -5,7 +5,7 @@ use crate::PREFIX;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
-use fluxolap_engine::{ops, AppState};
+use fluxolap_engine::{ops, provision, AppState};
 
 /// Lists a database's cubes.
 #[utoipa::path(get, path = "/api/v1/databases/{db}/cubes", tag = "cubes",
@@ -64,7 +64,8 @@ pub async fn get(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32
     Ok(axum::Json(CubeDto::new(&dimensions, cubes.get(id).expect("just found"), db.loaded.storage.filled_count(id), db.loaded.storage.modified(id))))
 }
 
-/// Renames a cube.
+/// Renames a cube. Refused (409) for the attribute cube of a dimension,
+/// which is renamed with the dimension.
 #[utoipa::path(patch, path = "/api/v1/databases/{db}/cubes/{cube}", tag = "cubes",
     params(("db" = u32, Path, description = "Database id"), ("cube" = u32, Path, description = "Cube id")), request_body = CubeUpdate,
     responses(
@@ -74,27 +75,29 @@ pub async fn get(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32
     ))]
 pub async fn update(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>, Json(req): Json<CubeUpdate>) -> ApiResult<axum::Json<CubeDto>> {
     let db = database(&state, db)?;
-    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
-    let mut cubes = db.loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
-    let id = cube_id(&cubes, db.id, cube)?;
+    let id = cube_id(&db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison), db.id, cube)?;
     if let Some(name) = &req.name {
-        cubes.rename(id, name).map_err(ops::map_cube_error)?;
-        db.loaded.mark_dirty();
+        provision::rename_cube(&db.loaded, db.id, id, name)?;
     }
+    let dimensions = db.loaded.dimensions.read().unwrap_or_else(fluxolap_storage::unpoison);
+    let cubes = db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison);
+    // Not `id`: another request may have deleted the cube since.
+    let id = cube_id(&cubes, db.id, cube)?;
     Ok(axum::Json(CubeDto::new(&dimensions, cubes.get(id).expect("just found"), db.loaded.storage.filled_count(id), db.loaded.storage.modified(id))))
 }
 
-/// Deletes a cube and its cells.
+/// Deletes a cube and its cells. Refused (409) for the attribute cube of a
+/// dimension, which is deleted with the dimension.
 #[utoipa::path(delete, path = "/api/v1/databases/{db}/cubes/{cube}", tag = "cubes",
     params(("db" = u32, Path, description = "Database id"), ("cube" = u32, Path, description = "Cube id")),
-    responses((status = 204), (status = 404, body = crate::error::Problem, content_type = "application/problem+json")))]
+    responses(
+        (status = 204),
+        (status = 404, body = crate::error::Problem, content_type = "application/problem+json"),
+        (status = 409, body = crate::error::Problem, content_type = "application/problem+json"),
+    ))]
 pub async fn delete(State(state): State<AppState>, Path((db, cube)): Path<(u32, u32)>) -> ApiResult<StatusCode> {
     let db = database(&state, db)?;
-    let mut cubes = db.loaded.cubes.write().unwrap_or_else(fluxolap_storage::unpoison);
-    let id = cube_id(&cubes, db.id, cube)?;
-    cubes.destroy(id).map_err(ops::map_cube_error)?;
-    db.loaded.storage.cube_destroyed(id);
-    drop(cubes);
-    db.loaded.mark_dirty();
+    let id = cube_id(&db.loaded.cubes.read().unwrap_or_else(fluxolap_storage::unpoison), db.id, cube)?;
+    provision::destroy_cube(&db.loaded, db.id, id)?;
     Ok(StatusCode::NO_CONTENT)
 }

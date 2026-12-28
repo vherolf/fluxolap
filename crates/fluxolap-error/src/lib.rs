@@ -25,6 +25,8 @@ impl ErrorCode {
     pub const INVALID_DIMENSION_NAME: ErrorCode = ErrorCode(3003);
     pub const DIMENSION_NAME_IN_USE: ErrorCode = ErrorCode(3005);
     pub const DIMENSION_IN_USE: ErrorCode = ErrorCode(3006);
+    pub const DIMENSION_UNDELETABLE: ErrorCode = ErrorCode(3007);
+    pub const DIMENSION_UNRENAMABLE: ErrorCode = ErrorCode(3008);
     pub const ELEMENT_CIRCULAR_REFERENCE: ErrorCode = ErrorCode(4001);
     pub const ELEMENT_NAME_IN_USE: ErrorCode = ErrorCode(4002);
     pub const ELEMENT_NOT_FOUND: ErrorCode = ErrorCode(4004);
@@ -35,6 +37,8 @@ impl ErrorCode {
     pub const INVALID_CUBE_NAME: ErrorCode = ErrorCode(5001);
     pub const CUBE_EMPTY: ErrorCode = ErrorCode(5003);
     pub const CUBE_NAME_IN_USE: ErrorCode = ErrorCode(5008);
+    pub const CUBE_UNDELETABLE: ErrorCode = ErrorCode(5009);
+    pub const CUBE_UNRENAMABLE: ErrorCode = ErrorCode(5010);
     pub const INVALID_CUBE_TYPE: ErrorCode = ErrorCode(5021);
     pub const MAX_CELL_REACHED: ErrorCode = ErrorCode(90001);
     pub const SPLASH_NOT_POSSIBLE: ErrorCode = ErrorCode(5012);

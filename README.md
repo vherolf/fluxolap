@@ -47,9 +47,11 @@ Then open <http://localhost:7777/ui/> for fluxoscope or <http://localhost:7777/a
 - **Another port.** `-p 7778:7777` serves it on <http://localhost:7778/> (the second number is the port inside the container).
 - **Keep your data.** Without a data folder everything is in memory and gone when the container stops:
   ```bash
-  docker run -p 7777:7777 -e FLUXOLAP_DATA_DIR=/data -v "$HOME/fluxolap-data:/data" ghcr.io/vherolf/fluxolap:v1.0.0
+  docker run -p 7777:7777 -e FLUXOLAP_DATA_DIR=/data -v fluxolap-data:/data ghcr.io/vherolf/fluxolap:v1.0.0
   ```
-  It saves on a normal stop (`Ctrl+C`, `docker stop`), not on `docker kill`.
+  `fluxolap-data` is a Docker volume. It saves on a normal stop (`Ctrl+C`, `docker stop`), not on `docker kill`.
+- **A folder of your own for the data.** The server runs as user 10001, not as root (releases up to 4.0: as root), and doesn't start if it can't write to the folder. Either run it as yourself: `mkdir -p "$HOME/fluxolap-data"`, then the command above with `--user "$(id -u):$(id -g)" -v "$HOME/fluxolap-data:/data"`; or give the folder to that user: `sudo chown -R 10001:10001 <folder>`. A folder or volume filled by a release up to 4.0 belongs to root and needs one of the two (for a volume: `docker run --rm --user 0 --entrypoint chown -v fluxolap-data:/data ghcr.io/vherolf/fluxolap -R 10001:10001 /data`).
+- **Health.** The image has a health check (`docker ps` shows the result): the server answers requests.
 - **In the background.** `docker run -d --name fluxolap -p 7777:7777 ghcr.io/vherolf/fluxolap`, then `docker logs fluxolap`, and `docker stop fluxolap` to stop it.
 - **Without the examples.** Add `-e FLUXOLAP_EXAMPLES=`.
 - **fluxoterm.** `docker exec -it fluxolap fluxoterm` runs the terminal client inside a container named `fluxolap`.
@@ -62,7 +64,7 @@ Proxmox VE 9.1 and newer can make an LXC container straight from the Docker imag
 2. **Create the container** from that template (*Create CT*, or `pct create`), with a network interface on your bridge.
 3. **Start it** and open `http://<container-ip>:7777/ui/`.
 
-- **Keep your data.** Add a mount point at `/data` (e.g. `pct set <id> --mp0 local-lvm:4,mp=/data`) and the environment variable `FLUXOLAP_DATA_DIR=/data` (*Options* → *Environment*). It saves on *Shutdown* (`pct shutdown <id>`), not on *Stop* (`pct stop <id>`), which kills the container.
+- **Keep your data.** Add a mount point at `/data` (e.g. `pct set <id> --mp0 local-lvm:4,mp=/data`) and the environment variable `FLUXOLAP_DATA_DIR=/data` (*Options* → *Environment*). The server runs as user 10001 in the container, so the mount point has to be writable for that user; if it isn't, the server doesn't start and its log says so. It saves on *Shutdown* (`pct shutdown <id>`), not on *Stop* (`pct stop <id>`), which kills the container.
 - **Upgrade.** Pull the new tag and create a new container with the same mount point. Pin a version tag, as with Docker.
 - **fluxoterm.** `pct exec <id> -- fluxoterm` on the Proxmox host.
 - **Without the examples.** Set the environment variable `FLUXOLAP_EXAMPLES` to an empty value.
@@ -312,7 +314,7 @@ fluxolap has **no authentication**: anyone who can reach its port can read, chan
 
 ### Persistence
 
-By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. If the directory can't be used, the server doesn't start. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
+By default the server is fully in-memory. Set `FLUXOLAP_DATA_DIR` to opt into persistence: at startup the server loads the database registry (`registry.bin.zst`) and every registered database file from that directory. If the directory can't be used or written to, the server doesn't start. A clean stop (Ctrl+C/SIGINT, SIGTERM from a process manager, or SIGPWR, which LXC/Proxmox sends on shutdown) saves every loaded database and the registry back before the process exits. A hard kill (`kill -9`) does **not** save.
 
 ```bash
 FLUXOLAP_DATA_DIR=/var/lib/fluxolap cargo run --release -p fluxolap-server

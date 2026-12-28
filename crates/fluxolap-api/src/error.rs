@@ -55,6 +55,10 @@ pub fn status_for(code: ErrorCode) -> StatusCode {
         ErrorCode::DATABASE_NAME_IN_USE
         | ErrorCode::DIMENSION_NAME_IN_USE
         | ErrorCode::DIMENSION_IN_USE
+        | ErrorCode::DIMENSION_UNDELETABLE
+        | ErrorCode::DIMENSION_UNRENAMABLE
+        | ErrorCode::CUBE_UNDELETABLE
+        | ErrorCode::CUBE_UNRENAMABLE
         | ErrorCode::ELEMENT_NAME_IN_USE
         | ErrorCode::CUBE_NAME_IN_USE
         | ErrorCode::ELEMENT_CIRCULAR_REFERENCE

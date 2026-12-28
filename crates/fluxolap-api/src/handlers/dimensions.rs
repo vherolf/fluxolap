@@ -57,7 +57,8 @@ pub async fn get(State(state): State<AppState>, Path((db, dim)): Path<(u32, u32)
 }
 
 /// Renames a dimension, along with its attribute dimension/cube and its
-/// system element.
+/// system element. Refused (409) for the system dimension and for the
+/// attribute dimension of another one.
 #[utoipa::path(patch, path = "/api/v1/databases/{db}/dimensions/{dim}", tag = "dimensions",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id")), request_body = DimensionUpdate,
     responses(
@@ -76,7 +77,8 @@ pub async fn update(State(state): State<AppState>, Path((db, dim)): Path<(u32, u
 }
 
 /// Deletes a dimension with its attribute dimension/cube and system
-/// element. Refused (409) while another cube uses it.
+/// element. Refused (409) while another cube uses it, for the system
+/// dimension, and for the attribute dimension of another one.
 #[utoipa::path(delete, path = "/api/v1/databases/{db}/dimensions/{dim}", tag = "dimensions",
     params(("db" = u32, Path, description = "Database id"), ("dim" = u32, Path, description = "Dimension id")),
     responses(
