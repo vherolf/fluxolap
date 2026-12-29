@@ -88,13 +88,9 @@ curl -L https://github.com/vherolf/fluxolap/releases/latest/download/fluxolap-x8
 ./start.sh                     # the server with the examples; prints how to connect
 ```
 
-**macOS (Apple silicon)**
+**macOS**
 
-```bash
-mkdir fluxolap && cd fluxolap
-curl -L https://github.com/vherolf/fluxolap/releases/latest/download/fluxolap-aarch64-apple-darwin.tar.gz | tar xz
-./start.sh                     # the server with the examples; prints how to connect
-```
+Use the [Docker image](#quick-start-docker): after 5.0 it runs natively on Apple silicon, and releases no longer have a macOS download. Or build from source (`cargo build --release`).
 
 The LibreOffice Calc extension is also a download of its own: <https://github.com/vherolf/fluxolap/releases/latest/download/fluxolap.oxt>.
 
