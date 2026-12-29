@@ -44,6 +44,7 @@ docker run -p 7777:7777 ghcr.io/vherolf/fluxolap
 Then open <http://localhost:7777/ui/> for fluxoscope or <http://localhost:7777/api/v1/docs> for the API docs. `Ctrl+C` stops it.
 
 - **Tags.** `latest` (the default) is the newest release; every release also has its version tag, e.g. `ghcr.io/vherolf/fluxolap:v1.0.0`. `latest` changes only when you `docker pull` again. For a server that keeps data, pin a version tag, so a pull doesn't bring a new major version unnoticed.
+- **Processors.** Releases after 5.0 are built for x86-64 and arm64 (Apple Silicon Macs, arm64 servers) under the same tag, and Docker takes the right one; up to 5.0 the image is x86-64 only.
 - **Another port.** `-p 7778:7777` serves it on <http://localhost:7778/> (the second number is the port inside the container).
 - **Keep your data.** Without a data folder everything is in memory and gone when the container stops:
   ```bash

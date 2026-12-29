@@ -1,10 +1,20 @@
+# The image is built for the machine's own platform, x86-64 or arm64 (TARGETARCH, set by the builder: amd64, arm64).
+ARG TARGETARCH
+
+# trunk, for the build of the web UI (fluxoscope), one stage per platform; only the one needed is built.
+# The checksums are those published with the release (<file>.sha256): change them with the version.
+FROM scratch AS trunk-amd64
+ADD --checksum=sha256:f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz /trunk.tar.gz
+FROM scratch AS trunk-arm64
+ADD --checksum=sha256:b1d8e60e454f7fc182d9a4d95d1506ffbae947d8ba90f8f6f02da93b60f980f9 https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-aarch64-unknown-linux-gnu.tar.gz /trunk.tar.gz
+FROM trunk-${TARGETARCH} AS trunk
+
 # The Rust version is pinned, so a release builds with what it was tested with. "bookworm" has to be the
 # Debian release of the image below: a server built against a newer glibc may not start there.
 FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /app
 # trunk and the WebAssembly target, to build the web UI (fluxoscope).
-# The checksum is the one published with the release (<file>.sha256): change both together.
-ADD --checksum=sha256:f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz /tmp/trunk.tar.gz
+COPY --from=trunk /trunk.tar.gz /tmp/trunk.tar.gz
 RUN tar -xzf /tmp/trunk.tar.gz -C /usr/local/bin trunk && rustup target add wasm32-unknown-unknown
 COPY . .
 RUN cargo build --release --locked -p fluxolap-server -p fluxoterm \
