@@ -1,7 +1,7 @@
 name: Release
 
-# Only tags shaped like vX.Y.Z reach the workflow at all; the check-tag job
-# then gates the actual build/release on it being a major release (vX.0.0).
+# Every version tag vX.Y.Z is a release: major, minor or patch. The check-tag job
+# leaves out what else matches the pattern below, such as v5.1.0-rc1.
 #
 # A manual run (Actions tab, "Run workflow") is a rehearsal: it does every step
 # of a release as v0.0.0-test, but publishes nothing. It makes no GitHub Release
@@ -20,32 +20,32 @@ jobs:
   check-tag:
     runs-on: ubuntu-latest
     outputs:
-      # Whether to build at all (a major tag, or a manual rehearsal).
-      is_major: ${{ steps.check.outputs.is_major }}
-      # Whether to publish what was built (a major tag only).
+      # Whether to build at all (a tag vX.Y.Z, or a manual rehearsal).
+      is_release: ${{ steps.check.outputs.is_release }}
+      # Whether to publish what was built (a tag vX.Y.Z only).
       publish: ${{ steps.check.outputs.publish }}
       # The version in the file names and the image tag.
       version: ${{ steps.check.outputs.version }}
     steps:
-      - name: Check for major release tag (vX.0.0)
+      - name: Check for a release tag (vX.Y.Z)
         id: check
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "Manual run: a rehearsal as v0.0.0-test, nothing is published"
-            echo "is_major=true" >> "$GITHUB_OUTPUT"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "version=v0.0.0-test" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           TAG="${{ github.ref_name }}"
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" =~ ^v[0-9]+\.0\.0$ ]]; then
-            echo "Tag $TAG is a major release"
-            echo "is_major=true" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag $TAG is a release"
+            echo "is_release=true" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Tag $TAG is not a major release (only vX.0.0 tags trigger a build)"
-            echo "is_major=false" >> "$GITHUB_OUTPUT"
+            echo "Tag $TAG is not a release (only vX.Y.Z tags trigger a build)"
+            echo "is_release=false" >> "$GITHUB_OUTPUT"
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -54,7 +54,7 @@ jobs:
   # stop a release too -- fix them (or allow them, with a reason) and tag again.
   clippy:
     needs: check-tag
-    if: needs.check-tag.outputs.is_major == 'true'
+    if: needs.check-tag.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -73,15 +73,13 @@ jobs:
 
   build:
     needs: [check-tag, clippy]
-    if: needs.check-tag.outputs.is_major == 'true'
+    if: needs.check-tag.outputs.is_release == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -137,7 +135,7 @@ jobs:
 
   release:
     needs: [check-tag, build]
-    if: needs.check-tag.outputs.is_major == 'true'
+    if: needs.check-tag.outputs.is_release == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -181,15 +179,48 @@ jobs:
           path: dist/*
           retention-days: 7
 
+  # The image, once per platform and each on a runner of that platform (compiling Rust under emulation takes hours).
+  # Each one is started before it goes out. A release pushes them without a tag, by digest; docker-tags joins them.
   docker:
     needs: [check-tag, clippy]
-    if: needs.check-tag.outputs.is_major == 'true'
-    runs-on: ubuntu-latest
+    if: needs.check-tag.outputs.is_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: fluxolap:test
+
+      # The image's own health check: the server has loaded the example databases and answers.
+      - name: Start the image
+        run: |
+          docker run -d --name test --health-interval 5s --health-start-period 5s fluxolap:test
+          for i in $(seq 60); do
+            state="$(docker inspect -f '{{.State.Health.Status}}' test)"
+            [ "$state" = healthy ] && break
+            sleep 2
+          done
+          docker logs test
+          docker image inspect -f '{{.Architecture}}' fluxolap:test
+          [ "$state" = healthy ]
 
       - name: Log in to GitHub Container Registry
         if: needs.check-tag.outputs.publish == 'true'
@@ -199,13 +230,61 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A rehearsal builds the image too (so a broken Dockerfile shows) but
-      # doesn't push it.
-      - name: Build and push image
+      # From the build cache of the step above. A rehearsal stops before this.
+      - name: Push image by digest
+        id: push
+        if: needs.check-tag.outputs.publish == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
-          push: ${{ needs.check-tag.outputs.publish == 'true' }}
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ needs.check-tag.outputs.version }}
-            ghcr.io/${{ github.repository }}:latest
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Note the digest
+        if: needs.check-tag.outputs.publish == 'true'
+        run: |
+          mkdir digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "digests/${digest#sha256:}"
+
+      - name: Upload the digest
+        if: needs.check-tag.outputs.publish == 'true'
+        uses: actions/upload-artifact@v5
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # One tag for both platforms: docker pull takes the one of its machine. Only when both were built.
+  docker-tags:
+    needs: [check-tag, docker]
+    if: needs.check-tag.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@v5
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag
+        working-directory: digests
+        run: |
+          image="ghcr.io/${{ github.repository }}"
+          docker buildx imagetools create \
+            -t "$image:${{ needs.check-tag.outputs.version }}" -t "$image:latest" \
+            $(printf "$image@sha256:%s " *)
+          docker buildx imagetools inspect "$image:${{ needs.check-tag.outputs.version }}"
